@@ -16,7 +16,23 @@ struct Adapter { c: Context }
 
 fn Instance.init(desc: bgpu_hal.InstanceDescriptor) -> Instance needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
     let objc = try { bgpu_metal.Objc.load()? } catch { bgpu_metal.LoadError { .. } => fail bgpu_hal.InstanceError { message: "Metal is not on this system" } }
-    Instance { objc, devices: bgpu_metal.MTLDevice.copy_all(), clock: bgpu_metal.Clock.new(), flags: desc.flags, options: desc.backend_options.metal }
+    let devices = bgpu_metal.MTLDevice.copy_all()
+    let pool = objc.open_pool()
+    if devices.is_null() || devices.count(objc) == 0 {
+        objc.release(devices.raw)
+        let fallback = bgpu_metal.MTLDevice.system_default()
+        if !fallback.is_null() {
+            let items: [u64; 1] = [fallback.raw]
+            let arr = bgpu_metal.NSArray.array_with_objects_count(objc, items, 1)
+            let _ = objc.retain(arr.raw)
+            objc.release(fallback.raw)
+            devices = arr
+        } else {
+            devices = bgpu_metal.NSArray {}
+        }
+    }
+    objc.close_pool(move pool)
+    Instance { objc, devices, clock: bgpu_metal.Clock.new(), flags: desc.flags, options: desc.backend_options.metal }
 }
 
 fn Instance.close(move i: Instance) needs { bgpu_hal.Gpu } { i.objc.release(i.devices.raw) }
@@ -29,7 +45,9 @@ fn Instance.enumerate_adapters(i: Instance) -> Vec<bgpu_hal.ExposedAdapter> need
     for rank in 0..4u32 {
         for k in 0..n {
             let device = bgpu_metal.MTLDevice { raw: i.devices.object_at_index(i.objc, k) }
-            let order: u32 = (if device.is_low_power(i.objc) { 2 } else { 0 }) + (if device.is_headless(i.objc) { 1 } else { 0 })
+            let is_low = i.objc.responds(device.raw, c"isLowPower") && device.is_low_power(i.objc)
+            let is_headless = i.objc.responds(device.raw, c"isHeadless") && device.is_headless(i.objc)
+            let order: u32 = (if is_low { 2 } else { 0 }) + (if is_headless { 1 } else { 0 })
             if order != rank { continue }
             match i.expose_device(device) {
                 .Some(x) => out.push(move x),
@@ -102,7 +120,7 @@ fn FormatCaps.of(p: FormatCaps, format: bgpu_types.TextureFormat) -> u32 {
         }
         .Rgb9e5Ufloat => if p.apple3 { all } else { linear },
         .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc2RgbaUnorm | .Bc2RgbaUnormSrgb | .Bc3RgbaUnorm | .Bc3RgbaUnormSrgb | .Bc4RUnorm | .Bc4RSnorm | .Bc5RgUnorm | .Bc5RgSnorm
-            | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Bc7RgbaUnorm | .Bc7RgbaUnormSrgb => linear,
+            | .Bc6hRgbUfloat | .Bc6hRgbFloat | .Bc7RgbaUnorm | .Bc7RgbaUnormSrgb => if p.format_bc { linear } else { 0 },
         .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb | .Etc2Rgba8Unorm | .Etc2Rgba8UnormSrgb | .EacR11Unorm | .EacR11Snorm
             | .EacRg11Unorm | .EacRg11Snorm => if p.format_eac_etc { linear } else { 0 },
         .Astc { .. } => if p.format_astc || p.format_astc_hdr { linear } else { 0 },

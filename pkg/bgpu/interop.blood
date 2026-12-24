@@ -21,6 +21,37 @@ pub fn Adapter.create_device_from_hal(a: Adapter, move raw: bgpu_hal.OpenDevice,
 /// (`bgpu_hal.metal`), or a screen without a window system (`bgpu_hal.vulkan`).
 pub fn Instance.create_surface_from_hal(i: Instance, move raw: bgpu_hal.Surface) -> Surface needs { std.Unsafe } { Surface { core: i.core.create_surface_from_hal(move raw) } }
 
+/// A surface backed by a caller-owned `CAMetalLayer *` on macOS or iOS.
+pub fn Instance.create_surface_from_metal_layer(i: Instance, layer: u64) -> Surface needs { Gpu, std.Unsafe } fails { Error } {
+    if layer == 0 { fail Error { kind: .Validation, message: "CAMetalLayer pointer is null" } }
+    let raws: Vec<bgpu_hal.Surface> = Vec.new_linear()
+    let message: str = ""
+    let ok = i.with_hal(|mut x: bgpu_core.InstanceState| -> bool {
+        let .Some(at) = x.place_of(.Metal) else {
+            message = "the instance has no Metal backend"
+            return false
+        }
+        try {
+            let s = bgpu_hal.metal.create_surface_from_raw_layer(x.backends[at], layer)?
+            raws.push_linear(move s)
+            true
+        } catch { e => {
+            message = e.text()
+            false
+        } }
+    })
+    if !ok {
+        raws.drain_with(|move s: bgpu_hal.Surface| { bgpu_hal.Surface.close(move s) })
+        fail Error { kind: .Unavailable, message }
+    }
+    let raw = try { raws.pop_linear()? } catch { NotFound { .. } => {
+        raws.drain_with(|move s: bgpu_hal.Surface| { bgpu_hal.Surface.close(move s) })
+        fail Error { kind: .Unavailable, message: "the instance has no Metal backend" }
+    } }
+    raws.drain_with(|move s: bgpu_hal.Surface| { bgpu_hal.Surface.close(move s) })
+    i.create_surface_from_hal(move raw)
+}
+
 /// Runs `f` with what is behind an instance. It must not use the instance itself.
 pub fn Instance.with_hal<R>(i: Instance, f: |mut bgpu_core.InstanceState| -> R from { f }) -> R needs { std.Unsafe } { i.core.with_hal(f) }
 pub fn Adapter.as_hal(a: Adapter) -> view bgpu_hal.Adapter from { a } needs { std.Unsafe } { a.core.as_hal() }

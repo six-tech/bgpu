@@ -1,0 +1,141 @@
+/// Unit tests for the Metal back end (macOS & iOS runtime policy, format capabilities, surface modes, and IOSurface validation).
+namespace bgpu_hal.metal
+
+test "system_msl selects iOS and macOS language versions accurately" {
+    // macOS thresholds
+    assert system_msl(1100, false) == bgpu_metal.MTLLanguageVersion.Version2_3
+    assert system_msl(1200, false) == bgpu_metal.MTLLanguageVersion.Version2_4
+    assert system_msl(1300, false) == bgpu_metal.MTLLanguageVersion.Version3_0
+    assert system_msl(1400, false) == bgpu_metal.MTLLanguageVersion.Version3_1
+    assert system_msl(1500, false) == bgpu_metal.MTLLanguageVersion.Version3_2
+    assert system_msl(2600, false) == bgpu_metal.MTLLanguageVersion.Version4_0
+
+    // iOS thresholds (iOS 17 -> MSL 3.1, iOS 18 -> MSL 3.2, iOS 26 -> MSL 4.0)
+    assert system_msl(1400, true) == bgpu_metal.MTLLanguageVersion.Version2_3
+    assert system_msl(1500, true) == bgpu_metal.MTLLanguageVersion.Version2_4
+    assert system_msl(1600, true) == bgpu_metal.MTLLanguageVersion.Version3_0
+    assert system_msl(1700, true) == bgpu_metal.MTLLanguageVersion.Version3_1
+    assert system_msl(1705, true) == bgpu_metal.MTLLanguageVersion.Version3_1
+    assert system_msl(1800, true) == bgpu_metal.MTLLanguageVersion.Version3_2
+    assert system_msl(2600, true) == bgpu_metal.MTLLanguageVersion.Version4_0
+}
+
+test "ray_tracing_supported enforces iOS 18 vs macOS 15 threshold" {
+    assert !ray_tracing_supported(1499, false)
+    assert ray_tracing_supported(1500, false)
+    assert ray_tracing_supported(2600, false)
+
+    assert !ray_tracing_supported(1500, true)
+    assert !ray_tracing_supported(1705, true)
+    assert ray_tracing_supported(1800, true)
+    assert ray_tracing_supported(2600, true)
+}
+
+test "FormatCaps gates BC, ETC2, and Depth24Stencil8 between iOS and macOS" {
+    let linear = bgpu_hal.TextureFormatCapabilities.SAMPLED_LINEAR
+
+    let ios_caps = FormatCaps {
+        format_bc: false,
+        format_depth24_stencil8: false,
+        format_eac_etc: true,
+        format_astc: true,
+    }
+    assert ios_caps.of(.Bc1RgbaUnorm) & linear == 0
+    assert ios_caps.of(.Bc7RgbaUnormSrgb) & linear == 0
+    assert ios_caps.of(.Etc2Rgb8Unorm) & linear != 0
+    assert ios_caps.of(.EacRg11Unorm) & linear != 0
+    assert ios_caps.map_format(.Depth24Plus) == bgpu_metal.MTLPixelFormat.Depth32Float
+    assert ios_caps.map_format(.Depth24PlusStencil8) == bgpu_metal.MTLPixelFormat.Depth32Float_Stencil8
+    assert ios_caps.map_view_format(.Depth24PlusStencil8, bgpu_hal.FormatAspects.STENCIL) == bgpu_metal.MTLPixelFormat.X32_Stencil8
+
+    let mac_caps = FormatCaps {
+        format_bc: true,
+        format_depth24_stencil8: true,
+        format_eac_etc: false,
+        format_astc: false,
+    }
+    assert mac_caps.of(.Bc1RgbaUnorm) & linear != 0
+    assert mac_caps.of(.Bc7RgbaUnormSrgb) & linear != 0
+    assert mac_caps.of(.Etc2Rgb8Unorm) & linear == 0
+    assert mac_caps.map_format(.Depth24Plus) == bgpu_metal.MTLPixelFormat.Depth24Unorm_Stencil8
+    assert mac_caps.map_format(.Depth24PlusStencil8) == bgpu_metal.MTLPixelFormat.Depth24Unorm_Stencil8
+    assert mac_caps.map_view_format(.Depth24PlusStencil8, bgpu_hal.FormatAspects.STENCIL) == bgpu_metal.MTLPixelFormat.X24_Stencil8
+}
+
+test "Query.features gates BC, FLOAT32_FILTERABLE, ETC2, and ray tracing cleanly" {
+    let ios_q = Query {
+        caps: Capabilities { msl: bgpu_metal.MTLLanguageVersion.Version3_1 },
+        formats: FormatCaps { format_bc: false, format_eac_etc: true, format_astc: true },
+        float32_filterable: false,
+        ray_tracing: false,
+    }
+    let ios_f = ios_q.features(ios_q.capabilities(0))
+    assert !ios_f.contains(bgpu_types.Features.TEXTURE_COMPRESSION_BC)
+    assert !ios_f.contains(bgpu_types.Features.TEXTURE_COMPRESSION_BC_SLICED_3D)
+    assert !ios_f.contains(bgpu_types.Features.FLOAT32_FILTERABLE)
+    assert ios_f.contains(bgpu_types.Features.TEXTURE_COMPRESSION_ETC2)
+    assert ios_f.contains(bgpu_types.Features.TEXTURE_COMPRESSION_ASTC)
+    assert !ios_f.contains(bgpu_types.Features.EXPERIMENTAL_RAY_QUERY)
+
+    let mac_q = Query {
+        caps: Capabilities { msl: bgpu_metal.MTLLanguageVersion.Version3_2 },
+        formats: FormatCaps { format_bc: true, format_eac_etc: false },
+        float32_filterable: true,
+        ray_tracing: true,
+    }
+    let mac_f = mac_q.features(mac_q.capabilities(0))
+    assert mac_f.contains(bgpu_types.Features.TEXTURE_COMPRESSION_BC)
+    assert mac_f.contains(bgpu_types.Features.TEXTURE_COMPRESSION_BC_SLICED_3D)
+    assert mac_f.contains(bgpu_types.Features.FLOAT32_FILTERABLE)
+    assert !mac_f.contains(bgpu_types.Features.TEXTURE_COMPRESSION_ETC2)
+    assert mac_f.contains(bgpu_types.Features.EXPERIMENTAL_RAY_QUERY)
+}
+
+test "surface_present_modes returns Fifo only on iOS and Fifo+Immediate on macOS" {
+    let ios_modes = surface_present_modes(false)
+    assert ios_modes.len() == 1 && ios_modes[0] == bgpu_types.PresentMode.Fifo
+
+    let mac_modes = surface_present_modes(true)
+    assert mac_modes.len() == 2 && mac_modes[0] == bgpu_types.PresentMode.Fifo && mac_modes[1] == bgpu_types.PresentMode.Immediate
+}
+
+test "validate_iosurface_descriptor enforces Metal IOSurface invariants" {
+    let empty: [bgpu_types.TextureFormat; 0] = []
+    let valid = bgpu_hal.TextureDescriptor {
+        size: bgpu_types.Extent3d { width: 256, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: .D2,
+        format: .Bgra8Unorm,
+        usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.RESOURCE,
+        view_formats: empty,
+    }
+
+    assert validate_iosurface_descriptor(0x1000, valid) is .None
+    assert validate_iosurface_descriptor(0, valid) is .Some(_)
+
+    let d1 = bgpu_hal.TextureDescriptor { dimension: .D1, ..valid }
+    assert validate_iosurface_descriptor(0x1000, d1) is .Some(_)
+
+    let d3 = bgpu_hal.TextureDescriptor { dimension: .D3, ..valid }
+    assert validate_iosurface_descriptor(0x1000, d3) is .Some(_)
+
+    let mipped = bgpu_hal.TextureDescriptor { mip_level_count: 2, ..valid }
+    assert validate_iosurface_descriptor(0x1000, mipped) is .Some(_)
+
+    let msaa = bgpu_hal.TextureDescriptor { sample_count: 4, ..valid }
+    assert validate_iosurface_descriptor(0x1000, msaa) is .Some(_)
+
+    let array_tex = bgpu_hal.TextureDescriptor { size: bgpu_types.Extent3d { width: 256, height: 128, depth_or_array_layers: 2 }, ..valid }
+    assert validate_iosurface_descriptor(0x1000, array_tex) is .Some(_)
+
+    let zero_w = bgpu_hal.TextureDescriptor { size: bgpu_types.Extent3d { width: 0, height: 128, depth_or_array_layers: 1 }, ..valid }
+    assert validate_iosurface_descriptor(0x1000, zero_w) is .Some(_)
+
+    let planar = bgpu_hal.TextureDescriptor { format: .NV12, ..valid }
+    assert validate_iosurface_descriptor(0x1000, planar) is .Some(_)
+
+    // Single-plane Y/UV views of a planar IOSurface use a single-plane format + plane index.
+    let y_plane = bgpu_hal.TextureDescriptor { format: .R8Unorm, ..valid }
+    assert validate_iosurface_descriptor(0x1000, y_plane) is .None
+}

@@ -25,15 +25,19 @@ priv fn fills() -> bgpu_metal.CAAutoresizingMask { bgpu_metal.CAAutoresizingMask
 @derive(Copy) struct LayerOnView { layer_: bgpu_metal.CAMetalLayer, is_ours: bool }
 
 fn Instance.create_surface(i: Instance, _display: bgpu_types.RawDisplayHandle, window: bgpu_types.RawWindowHandle) -> Surface needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
-    let .AppKit { ns_view } = window else { fail bgpu_hal.InstanceError { message: "window handle is not a Metal-compatible handle" } }
-    let found = layer_on_view(i.objc, ns_view)?
+    let found = match window {
+        .AppKit { ns_view } => layer_on_view(i.objc, ns_view)?,
+        .UiKit { ui_view } => layer_on_ui_view(i.objc, ui_view)?,
+        _ => fail bgpu_hal.InstanceError { message: "window handle is not a Metal-compatible handle" },
+    }
     let s = Surface.from_layer(i.objc, found.layer_, found.is_ours)
     i.objc.release(found.layer_.raw)
     s
 }
 
-/// The layer of a view, if it is one of Metal's, or a new one that covers the view's. Views belong to the main thread.
+/// The layer of an `NSView` on macOS, if it is one of Metal's, or a new one that covers the view's. Views belong to the main thread.
 fn layer_on_view(o: bgpu_metal.Objc, ns_view: u64) -> LayerOnView needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    if ns_view == 0 { fail bgpu_hal.InstanceError { message: "the NSView handle is null" } }
     let pool = o.open_pool()
     defer o.close_pool(move pool)
     let view_ = bgpu_metal.NSView { raw: ns_view }
@@ -56,6 +60,27 @@ fn layer_on_view(o: bgpu_metal.Objc, ns_view: u64) -> LayerOnView needs { bgpu_h
     LayerOnView { layer_: own, is_ours: true }
 }
 
+/// The layer of a `UIView` on iOS, if it is one of Metal's, or a new one that covers the view's.
+priv fn layer_on_ui_view(o: bgpu_metal.Objc, ui_view: u64) -> LayerOnView needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    if ui_view == 0 { fail bgpu_hal.InstanceError { message: "the UIView handle is null" } }
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let view_ = bgpu_metal.UIView { raw: ui_view }
+    let root = view_.layer_(o)
+    if root.is_null() { fail bgpu_hal.InstanceError { message: "the view has no layer" } }
+    if o.is_kind(root.raw, bgpu_metal.CAMetalLayer.class_(o)) {
+        let _ = o.retain(root.raw)
+        return LayerOnView { layer_: bgpu_metal.CAMetalLayer { raw: root.raw }, is_ours: false }
+    }
+    let own = bgpu_metal.CAMetalLayer.new(o)
+    own.set_frame(o, root.bounds(o))
+    let view_scale = if o.responds(view_.raw, c"contentScaleFactor") { view_.content_scale_factor(o) } else { 0.0 }
+    let scale = if view_scale > 0.0 { view_scale } else { root.contents_scale(o) }
+    if scale > 0.0 { own.set_contents_scale(o, scale) }
+    root.add_sublayer(o, bgpu_metal.CALayer { raw: own.raw })
+    LayerOnView { layer_: own, is_ours: true }
+}
+
 /// It counts a reference of its own to the layer.
 fn Surface.from_layer(o: bgpu_metal.Objc, layer_: bgpu_metal.CAMetalLayer, is_ours: bool) -> Surface needs { bgpu_hal.Gpu } {
     let _ = o.retain(layer_.raw)
@@ -69,18 +94,24 @@ fn Surface.close(move s: Surface) needs { bgpu_hal.Gpu } {
     o.release(layer_.raw)
 }
 
+/// Supported present modes for a `CAMetalLayer`: iOS only supports `.Fifo` (no `displaySyncEnabled`).
+priv fn surface_present_modes(supports_display_sync: bool) -> Vec<bgpu_types.PresentMode> {
+    if supports_display_sync { [.Fifo, .Immediate] } else { [.Fifo] }
+}
+
 fn Surface.capabilities(s: Surface, formats: FormatCaps) -> bgpu_hal.SurfaceCapabilities needs { bgpu_hal.Gpu } {
     let all: Vec<bgpu_types.TextureFormat> = [.Bgra8Unorm, .Bgra8UnormSrgb, .Rgba16Float]
     if formats.format_rgb10a2_unorm_all { all.push(.Rgb10a2Unorm) }
     let bounds = s.layer_.bounds(s.objc)
     let scale = s.layer_.contents_scale(s.objc)
+    let supports_display_sync = s.objc.responds(s.layer_.raw, c"setDisplaySyncEnabled:")
     bgpu_hal.SurfaceCapabilities {
         formats: [bgpu_types.SurfaceFormatCapabilities { format: f, color_spaces: color_spaces_of(f) } for f in all],
         min_frame_latency: 1, max_frame_latency: 2,
         current_extent: .Some(bgpu_types.Extent3d { width: (bounds.size.width * scale).to_u32(), height: (bounds.size.height * scale).to_u32(), depth_or_array_layers: 1 }),
         usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC | bgpu_types.TextureUses.COPY_DST | bgpu_types.TextureUses.STORAGE_READ_ONLY
             | bgpu_types.TextureUses.STORAGE_WRITE_ONLY | bgpu_types.TextureUses.STORAGE_READ_WRITE,
-        present_modes: [.Fifo, .Immediate], composite_alpha_modes: [.Opaque, .PreMultiplied],
+        present_modes: surface_present_modes(supports_display_sync), composite_alpha_modes: [.Opaque, .PreMultiplied],
     }
 }
 
@@ -126,14 +157,18 @@ fn Surface.configure(s: Surface, device: Device, config: bgpu_hal.SurfaceConfigu
     l.set_device(o, device.c.device)
     l.set_pixel_format(o, device.c.formats.map_format(config.format))
     l.set_framebuffer_only(o, only_drawn)
-    if l.wants_extended_dynamic_range_content(o) != is_hdr { l.set_wants_extended_dynamic_range_content(o, is_hdr) }
+    if o.responds(l.raw, c"wantsExtendedDynamicRangeContent") && o.responds(l.raw, c"setWantsExtendedDynamicRangeContent:") {
+        if l.wants_extended_dynamic_range_content(o) != is_hdr { l.set_wants_extended_dynamic_range_content(o, is_hdr) }
+    }
     l.set_colorspace(o, color_space)
     o.release(color_space.addr)
     l.set_maximum_drawable_count(o, config.maximum_frame_latency.to_u64() + 1)
     l.set_drawable_size(o, bgpu_metal.CGSize { width: config.extent.width.to_f64(), height: config.extent.height.to_f64() })
     // `nextDrawable` waits for one instead of giving none after a second.
     l.set_allows_next_drawable_timeout(o, false)
-    l.set_display_sync_enabled(o, config.present_mode is .Fifo)
+    if o.responds(l.raw, c"setDisplaySyncEnabled:") {
+        l.set_display_sync_enabled(o, config.present_mode is .Fifo)
+    }
 }
 
 fn Surface.unconfigure(s: Surface) needs { bgpu_hal.Gpu } { s.discard_texture() }
@@ -156,7 +191,7 @@ fn Surface.acquire_texture(s: Surface) -> bgpu_hal.AcquiredSurfaceTexture needs 
     let window = s.window()
     // Nothing gives textures of a window nobody sees back, so waiting for one would take for ever. One that was never seen
     // may be about to be.
-    if !window.is_null() {
+    if !window.is_null() && o.responds(window.raw, c"occlusionState") {
         let is_visible = window.occlusion_state(o).contains(bgpu_metal.NSWindowOcclusionState.Visible)
         let was_visible = std.sync.Mutex.with(s.state, |mut state: SurfaceState| -> bool {
             let before = state.has_been_visible
@@ -200,11 +235,21 @@ fn Surface.display_hdr_info(s: Surface) -> Option<bgpu_types.DisplayHdrInfo> nee
     let o = s.objc.clone()
     let pool = o.open_pool()
     defer o.close_pool(move pool)
-    let screen = s.window().screen(o)
-    if screen.is_null() { return .None }
+    let window = s.window()
+    if window.is_null() || !o.responds(window.raw, c"screen") { return .None }
+    let screen = window.screen(o)
+    if screen.is_null() || !o.responds(screen.raw, c"maximumExtendedDynamicRangeColorComponentValue") { return .None }
     let current = screen.maximum_extended_dynamic_range_color_component_value(o)
-    let potential = screen.maximum_potential_extended_dynamic_range_color_component_value(o)
-    let reference = screen.maximum_reference_extended_dynamic_range_color_component_value(o)
+    let potential = if o.responds(screen.raw, c"maximumPotentialExtendedDynamicRangeColorComponentValue") {
+        screen.maximum_potential_extended_dynamic_range_color_component_value(o)
+    } else {
+        current
+    }
+    let reference = if o.responds(screen.raw, c"maximumReferenceExtendedDynamicRangeColorComponentValue") {
+        screen.maximum_reference_extended_dynamic_range_color_component_value(o)
+    } else {
+        0.0
+    }
     let info = bgpu_types.DisplayHdrInfo {}
     info.headroom = .Some(bgpu_types.DisplayHeadroom { current: finite(current), potential: finite(potential), reference: if reference > 0.0 { finite(reference) } else { .None } })
     info.coarse = .Some(bgpu_types.DisplayCoarseRange { high_dynamic_range: if finite(current) is .Some { .Some(current > 1.0) } else { .None } })

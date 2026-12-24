@@ -31,6 +31,57 @@ pub fn texture_from_raw_planes(d: bgpu_hal.Device, planes: [bgpu_metal.MTLTextur
     t
 }
 
+/// Validates descriptor invariants for an `IOSurface`-backed Metal texture.
+/// Metal requires a non-null `IOSurfaceRef`, 2D dimension, single mip level, sample count 1, and single layer.
+priv fn validate_iosurface_descriptor(iosurface_addr: u64, desc: bgpu_hal.TextureDescriptor) -> Option<str> {
+    if iosurface_addr == 0 { return .Some("IOSurface pointer is null") }
+    if !(desc.dimension is .D2) { return .Some("IOSurface texture must have D2 dimension") }
+    if desc.mip_level_count != 1 { return .Some("IOSurface texture must have mip_level_count == 1") }
+    if desc.sample_count != 1 { return .Some("IOSurface texture must have sample_count == 1") }
+    if desc.size.depth_or_array_layers != 1 { return .Some("IOSurface texture must have depth_or_array_layers == 1") }
+    if desc.size.width == 0 || desc.size.height == 0 { return .Some("IOSurface texture width and height must be non-zero") }
+    if desc.format is .NV12 | .P010 { return .Some("IOSurface texture requires a single-plane format") }
+    .None
+}
+
+/// Creates a zero-copy Metal texture backed by an `IOSurfaceRef` on `plane`, using `MTLStorageMode.Shared`.
+///
+/// Owns the `+1` Metal texture reference created by `newTextureWithDescriptor:iosurface:plane:` directly
+/// (no double-retain); `Device.destroy_texture` releases it.
+pub fn texture_from_iosurface(d: bgpu_hal.Device, iosurface: bgpu_metal.Ptr, plane: u64, desc: bgpu_hal.TextureDescriptor) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if !(d.backend is .Metal) {
+        std.Log.error("texture_from_iosurface requires a Metal device")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    if validate_iosurface_descriptor(iosurface.addr, desc) is .Some(why) {
+        std.Log.error("Invalid IOSurface texture descriptor: $why")
+        fail bgpu_hal.DeviceError.Unexpected
+    }
+    let m = d.metal[0]
+    let o = m.c.objc.clone()
+    let pool = o.open_pool()
+    defer o.close_pool(move pool)
+    let t = bgpu_metal.MTLTextureDescriptor.new(o)
+    if t.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+    t.set_texture_type(o, bgpu_metal.MTLTextureType.Type2D)
+    t.set_width(o, desc.size.width.to_u64())
+    t.set_height(o, desc.size.height.to_u64())
+    t.set_mipmap_level_count(o, 1)
+    t.set_sample_count(o, 1)
+    t.set_pixel_format(o, m.c.formats.map_format(desc.format))
+    t.set_usage(o, map_texture_usage(desc.format, desc.usage))
+    t.set_storage_mode(o, bgpu_metal.MTLStorageMode.Shared)
+    let raw = m.c.device.new_texture_with_descriptor_iosurface_plane(o, t, iosurface, plane)
+    o.release(t.raw)
+    if raw.is_null() {
+        std.Log.error("Metal failed to create IOSurface texture (plane $plane, ${desc.size.width}x${desc.size.height})")
+        fail bgpu_hal.DeviceError.OutOfMemory
+    }
+    m.c.with_label(desc.label, |s: bgpu_metal.NSString| { raw.set_label(o, s) })
+    m.count(true, 1)
+    bgpu_hal.Texture { raw: raw.raw, format: desc.format, copy_size: desc.copy_extent() }
+}
+
 /// The adapter for a device the program made, which must outlive all that comes of it. `.None` if it cannot be used.
 pub fn expose_adapter(i: bgpu_hal.Instance, device: bgpu_metal.MTLDevice) -> Option<bgpu_hal.ExposedAdapter> needs { bgpu_hal.Gpu } {
     match i {
@@ -61,6 +112,12 @@ pub fn create_surface_from_layer(i: bgpu_hal.Instance, layer_: bgpu_metal.CAMeta
         .Metal(m) => bgpu_hal.Surface.from_metal(Surface.from_layer(m.objc, layer_, false)),
         _ => fail bgpu_hal.InstanceError { message: "the instance is not of Metal" },
     }
+}
+
+/// Same as [[create_surface_from_layer]], taking a raw `CAMetalLayer *` address.
+pub fn create_surface_from_raw_layer(i: bgpu_hal.Instance, layer: u64) -> bgpu_hal.Surface needs { bgpu_hal.Gpu } fails { bgpu_hal.InstanceError } {
+    if layer == 0 { fail bgpu_hal.InstanceError { message: "CAMetalLayer pointer is null" } }
+    create_surface_from_layer(i, bgpu_metal.CAMetalLayer { raw: layer })?
 }
 
 /// Makes every command buffer wait for what [[add_wait_event]] asks for before the submission it is in. Otherwise Metal may

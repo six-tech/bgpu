@@ -47,12 +47,21 @@ pub shareable extern service Runtime {
 priv const RTLD_NOW: i32 = 2
 /// Looks in everything that is loaded.
 priv const RTLD_DEFAULT: i64 = -2
-priv const FRAMEWORKS: u64 = 5
-priv fn frameworks() -> [std.ffi.CStr; 5] {
+priv const REQUIRED_FRAMEWORKS: u64 = 4
+priv fn required_frameworks() -> [std.ffi.CStr; 4] {
     [
-        c"/System/Library/Frameworks/Foundation.framework/Foundation", c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
-        c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore", c"/System/Library/Frameworks/AppKit.framework/AppKit",
+        c"/System/Library/Frameworks/Foundation.framework/Foundation",
+        c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+        c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
         c"/System/Library/Frameworks/Metal.framework/Metal",
+    ]
+}
+priv const OPTIONAL_FRAMEWORKS: u64 = 3
+priv fn optional_frameworks() -> [std.ffi.CStr; 3] {
+    [
+        c"/System/Library/Frameworks/AppKit.framework/AppKit",
+        c"/System/Library/Frameworks/UIKit.framework/UIKit",
+        c"/System/Library/Frameworks/IOSurface.framework/IOSurface",
     ]
 }
 
@@ -60,10 +69,18 @@ priv fn open(name: std.ffi.CStr) -> u64 needs { Runtime } { if std.os.target() i
 /// The address of a function or a constant of the frameworks, or zero.
 pub fn symbol(name: std.ffi.CStr) -> u64 needs { Runtime } { if std.os.target() is std.os.Os.MacOs { Runtime.dlsym(RTLD_DEFAULT, name) } else { 0 } }
 
+priv fn register_selector(name: std.ffi.CStr) -> u64 needs { Runtime } {
+    let register = symbol(c"sel_registerName")
+    if register == 0 { 0 } else { Runtime.look_up(register, name) }
+}
+
 /// Loads the frameworks, which stay for as long as the program, and looks everything up.
+/// `AppKit`, `UIKit`, and `IOSurface` are probed optionally so both macOS and iOS succeed.
 pub fn Objc.load() -> Objc needs { Runtime } fails { LoadError } {
-    let names = frameworks()
-    for i in 0..FRAMEWORKS { if open(names[i]) == 0 { fail LoadError {} } }
+    let required = required_frameworks()
+    for i in 0..REQUIRED_FRAMEWORKS { if open(required[i]) == 0 { fail LoadError {} } }
+    let optional = optional_frameworks()
+    for i in 0..OPTIONAL_FRAMEWORKS { let _ = open(optional[i]) }
     let register = symbol(c"sel_registerName")
     let get_class = symbol(c"objc_getClass")
     let c = Objc { send: symbol(c"objc_msgSend"), retain: symbol(c"objc_retain"), release: symbol(c"objc_release"), pool_push: symbol(c"objc_autoreleasePoolPush"), pool_pop: symbol(c"objc_autoreleasePoolPop") }
@@ -74,6 +91,13 @@ pub fn Objc.load() -> Objc needs { Runtime } fails { LoadError } {
     // Zero for one that this version of the system does not have yet.
     for i in 0..CLASSES { c.classes[i] = Runtime.look_up(get_class, classes[i]) }
     c
+}
+
+/// Whether this process is running on iOS (`UIView` class present and `NSView` class absent).
+pub fn Objc.is_ios(c: Objc) -> bool needs { Runtime } {
+    let _ = c
+    let get_class = symbol(c"objc_getClass")
+    get_class != 0 && Runtime.look_up(get_class, c"UIView") != 0 && Runtime.look_up(get_class, c"NSView") == 0
 }
 
 /// Counts one more reference to an object, which may be null.
@@ -202,4 +226,44 @@ pub fn Objc.text_call(c: Objc) -> (u64, u64) { (c.send, c.text_selector()) }
 pub fn text_with(send: u64, selector: u64, s: u64) -> str needs { Driver } {
     let p = Ptr { addr: Msg.send_to_u(send, s, selector) }
     if p.is_null() { "" } else { p.read_text() }
+}
+
+/// `-[MTLDevice newTextureWithDescriptor:iosurface:plane:]`, returning an owned `+1` reference, or null.
+pub fn MTLDevice.new_texture_with_descriptor_iosurface_plane(d: MTLDevice, o: Objc, desc: MTLTextureDescriptor, iosurface: Ptr, plane: u64) -> MTLTexture needs { Driver } {
+    if d.is_null() || desc.is_null() || iosurface.is_null() { return MTLTexture {} }
+    let sel = register_selector(c"newTextureWithDescriptor:iosurface:plane:")
+    if sel == 0 { MTLTexture {} } else { MTLTexture { raw: Msg.send_uuu_to_u(o.send, d.raw, sel, desc.raw, iosurface.addr, plane) } }
+}
+
+/// `-[MTLDevice newCommandQueueWithMaxCommandBufferCount:]`, returning an owned `+1` reference, or null.
+/// Available on iOS 8+ and macOS 10.11+ (used as the fallback when `newCommandQueueWithDescriptor:` is absent on iOS 17 / macOS 14).
+pub fn MTLDevice.new_command_queue_with_max_command_buffer_count(d: MTLDevice, o: Objc, count: u64) -> MTLCommandQueue needs { Driver } {
+    if d.is_null() { return MTLCommandQueue {} }
+    let sel = register_selector(c"newCommandQueueWithMaxCommandBufferCount:")
+    if sel == 0 { MTLCommandQueue {} } else { MTLCommandQueue { raw: Msg.send_u_to_u(o.send, d.raw, sel, count) } }
+}
+
+/// `-[MTLCommandBuffer addCompletedHandler:]`
+pub fn MTLCommandBuffer.add_completed_handler(b: MTLCommandBuffer, o: Objc, block: Ptr) needs { Driver } {
+    if b.is_null() || block.is_null() { return }
+    let sel = register_selector(c"addCompletedHandler:")
+    if sel != 0 { Msg.send_u(o.send, b.raw, sel, block.addr) }
+}
+
+/// The class `UIView` (UIKit on iOS).
+@derive(Copy, Eq) @repr(transparent) pub struct UIView { pub raw: u64 = 0 }
+@inline pub fn UIView.is_null(v: UIView) -> bool { v.raw == 0 }
+
+/// `-[UIView layer]`
+pub fn UIView.layer_(v: UIView, o: Objc) -> CALayer needs { Driver } {
+    if v.is_null() { return CALayer {} }
+    let sel = register_selector(c"layer")
+    if sel == 0 { CALayer {} } else { CALayer { raw: Msg.send_to_u(o.send, v.raw, sel) } }
+}
+
+/// `-[UIView contentScaleFactor]`
+pub fn UIView.content_scale_factor(v: UIView, o: Objc) -> f64 needs { Driver } {
+    if v.is_null() { return 0.0 }
+    let sel = register_selector(c"contentScaleFactor")
+    if sel == 0 { 0.0 } else { Msg.send_to_d(o.send, v.raw, sel) }
 }

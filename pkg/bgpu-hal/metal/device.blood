@@ -20,14 +20,23 @@ fn Adapter.open(a: Adapter, features: bgpu_types.Features, limits: bgpu_types.Li
     let c = a.c
     let o = c.objc.clone()
     let pool = o.open_pool()
-    let how = bgpu_metal.MTLCommandQueueDescriptor.new(o)
-    how.set_max_command_buffer_count(o, MAX_COMMAND_BUFFERS)
-    let log = if has(features, bgpu_types.Features.DEBUG_PRINTF) { c.create_log_state() } else { 0 }
-    if log != 0 { how.set_log_state(o, bgpu_metal.MTLLogState { raw: log }) }
-    let queue = c.device.new_command_queue_with_descriptor(o, how)
-    o.release(log)
-    o.release(how.raw)
     defer o.close_pool(move pool)
+    let queue = if o.responds(c.device.raw, c"newCommandQueueWithDescriptor:") {
+        let how = bgpu_metal.MTLCommandQueueDescriptor.new(o)
+        if !how.is_null() {
+            how.set_max_command_buffer_count(o, MAX_COMMAND_BUFFERS)
+            let log = if has(features, bgpu_types.Features.DEBUG_PRINTF) { c.create_log_state() } else { 0 }
+            if log != 0 { how.set_log_state(o, bgpu_metal.MTLLogState { raw: log }) }
+            let q = c.device.new_command_queue_with_descriptor(o, how)
+            o.release(log)
+            o.release(how.raw)
+            q
+        } else {
+            c.device.new_command_queue_with_max_command_buffer_count(o, MAX_COMMAND_BUFFERS)
+        }
+    } else {
+        c.device.new_command_queue_with_max_command_buffer_count(o, MAX_COMMAND_BUFFERS)
+    }
     if queue.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
     a.open_with(queue, features, limits)
 }
@@ -89,7 +98,7 @@ fn Device.destroy_buffer(d: Device, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gp
 }
 
 fn Device.count_memory(d: Device) -> bgpu_hal.MemoryCount { std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| -> bgpu_hal.MemoryCount { m }) }
-priv fn Device.count(d: Device, is_image: bool, change: i64) {
+fn Device.count(d: Device, is_image: bool, change: i64) {
     std.sync.Shared.with_mutex(d.counts, |mut m: bgpu_hal.MemoryCount| { if is_image { m.images = (m.images.to_i64() + change).to_u64() } else { m.buffers = (m.buffers.to_i64() + change).to_u64() } })
 }
 
