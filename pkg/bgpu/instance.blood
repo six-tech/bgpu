@@ -7,6 +7,23 @@ pub linear struct Instance { priv core: bgpu_core.Instance }
 /// Looks for the APIs that `desc` asks for. Those that are not there are left out.
 pub fn Instance.new(desc: bgpu_types.InstanceDescriptor = bgpu_types.InstanceDescriptor {}) -> Instance needs { Gpu, std.Log } { Instance { core: bgpu_core.Instance.new("bgpu", desc) } }
 
+/// Initializes a single graphics API and returns its error rather than silently skipping it.
+pub fn Instance.try_backend(backend: bgpu_types.Backend, desc: bgpu_types.InstanceDescriptor = bgpu_types.InstanceDescriptor {}) -> Instance needs { Gpu, std.Log } fails { Error } {
+    let hal_backend: bgpu_hal.Backend = match backend {
+        .Noop => .Noop,
+        .Vulkan => .Vulkan,
+        .Metal => .Metal,
+        .Dx12 => .Dx12,
+        .Gl => .Gles,
+        .BrowserWebGpu => fail Error { kind: .Unavailable, message: "BrowserWebGpu backend is not supported on native targets" },
+    }
+    let core = try { bgpu_core.Instance.try_backend("bgpu", hal_backend, desc)? } catch { e => fail Error { kind: .Unavailable, message: e.text() } }
+    Instance { core: move core }
+}
+
+/// The `Backends` bitmask of live backends initialized in this instance.
+pub fn Instance.active_backends(i: Instance) -> u32 { i.core.active_backends() }
+
 /// The same, with what wgpu's environment variables say: `WGPU_BACKEND`, `WGPU_VALIDATION`, `WGPU_DX12_COMPILER`...
 /// OpenGL can only show something on Linux if it has the `display`, which a window's handle has.
 pub fn Instance.from_env(display: Option<bgpu_types.RawDisplayHandle> = .None) -> Instance needs { Gpu, std.Log, std.sys.Env } {

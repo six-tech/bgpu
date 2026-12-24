@@ -9,5 +9,5 @@ Package {
         Dep { name: "bgpu_types", caps: [.Env] }
     ]
     caps: [.Stdio, .Fs, .Env]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["bgpu_probe_backends"] }
 }

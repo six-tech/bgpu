@@ -241,3 +241,40 @@ test "pipeline_cache_key formats Vulkan and sanitized GL renderer names" {
     assert pipeline_cache_key(gl_long) == .Some("wgpu_pipeline_cache_gl_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789__")
     assert pipeline_cache_key(bgpu_types.AdapterInfo.new(.Other, .Noop)) == .None
 }
+
+test "Instance.try_backend initializes a single backend and surfaces exact errors" {
+    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+        // Succeeds for Noop when enabled, exposing only Backends.NOOP in active_backends().
+        let desc = bgpu_types.InstanceDescriptor {}
+        desc.backend_options.noop.enable = true
+        let noop_inst = Instance.try_backend(.Noop, desc)?
+        assert noop_inst.active_backends() == bgpu_types.Backends.NOOP
+        noop_inst.close()
+
+        // Fails with exact InstanceError message (not swallowed) when Noop is disabled.
+        let disabled = try {
+            let inst = Instance.try_backend(.Noop)?
+            inst.close()
+        }
+        assert disabled is .Err
+        if disabled is .Err(e) { assert e.kind == .Unavailable && !e.message.is_empty() }
+
+        // Fails cleanly for unsupported BrowserWebGpu on native targets.
+        let web = try {
+            let inst = Instance.try_backend(.BrowserWebGpu)?
+            inst.close()
+        }
+        assert web is .Err
+        if web is .Err(e) { assert e.kind == .Unavailable && !e.message.is_empty() }
+
+        // Fails cleanly on non-Apple hosts for Metal with a non-empty error message.
+        if !(std.os.target() is std.os.Os.MacOs) {
+            let metal = try {
+                let inst = Instance.try_backend(.Metal)?
+                inst.close()
+            }
+            assert metal is .Err
+            if metal is .Err(e) { assert e.kind == .Unavailable && !e.message.is_empty() }
+        }
+    } }
+}

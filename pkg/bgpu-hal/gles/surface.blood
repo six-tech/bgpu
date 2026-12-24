@@ -262,6 +262,9 @@ priv fn layer_of(view_: u64) -> u64 needs { bgpu_hal.Gpu } {
     System.objc_send(objc.symbol(c"objc_msgSend"), view_, name)
 }
 
+/// Whether `window` is an Android or OpenHarmony native window handle.
+fn is_android_window(window: bgpu_types.RawWindowHandle) -> bool { window is .AndroidNdk { .. } | .OhosNdk { .. } }
+
 /// The `EGL_RENDER_BUFFER` a window surface asks for. We don't want any of the buffering done by
 /// the driver, because we manage a swapchain on our side, but some drivers fail on surface
 /// creation seeing `EGL_SINGLE_BUFFER`.
@@ -348,7 +351,8 @@ priv fn Surface.create_window(s: Surface, config: bgpu_hal.SurfaceConfiguration)
     if by_address { native = bgpu_gl.At.words_mut(mut number) }
 
     let is_srgb = config.format.has_srgb_suffix()
-    let requested = render_buffer(p.kind)
+    let is_android = p.is_android || is_android_window(s.window)
+    let requested = render_buffer(p.kind, is_android)
     x.raw = s.make_egl_window(native, s.window_attributes(is_srgb, requested))
     let err = 0i32
     if x.raw.raw == 0 {

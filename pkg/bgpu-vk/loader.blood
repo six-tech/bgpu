@@ -88,15 +88,36 @@ pub fn SystemLibrary.open(name: str) -> Option<SystemLibrary> needs { Library } 
 pub fn SystemLibrary.symbol(l: SystemLibrary, name: std.ffi.CStr) -> u64 needs { Library } { library_symbol(l.handle, name) }
 pub fn SystemLibrary.close(l: SystemLibrary) needs { Library } { close_library(l.handle) }
 
+/// Resolves `name` from the process's default dynamic symbol table (`RTLD_DEFAULT`) on Linux and Android.
+pub fn SystemLibrary.default_symbol(name: std.ffi.CStr) -> u64 needs { Library } {
+    if std.os.target() is std.os.Os.Linux {
+        Library.dlsym(0, CStrPtr.of(name))
+    } else {
+        0
+    }
+}
+
+/// The Vulkan loader library names to try in order on `os`.
+/// Desktop Linux ships `libvulkan.so.1` while Android (which shares `std.os.Os.Linux`) ships `libvulkan.so`.
+pub fn library_names_for(os: std.os.Os) -> Vec<str> {
+    match os {
+        .Windows => ["vulkan-1.dll"],
+        .MacOs => ["libvulkan.dylib"],
+        .Linux => ["libvulkan.so.1", "libvulkan.so"],
+        _ => [],
+    }
+}
+
 /// Loads the Vulkan library by the name it has on this system, and the functions that need no instance.
 pub fn Entry.load() -> Entry needs { Vk, Library } fails { LoadError } {
-    if std.os.target() is std.os.Os.Windows {
-        Entry.load_from("vulkan-1.dll")?
-    } else if std.os.target() is std.os.Os.MacOs {
-        Entry.load_from("libvulkan.dylib")?
-    } else {
-        Entry.load_from("libvulkan.so.1")?
+    for name in library_names_for(std.os.target()) {
+        let loaded: Option<Entry> = try { .Some(Entry.load_from(name)?) } catch {
+            LoadError.MissingLibrary => .None,
+            LoadError.MissingFunction { name: fn_name } => fail LoadError.MissingFunction { name: fn_name },
+        }
+        if move loaded is .Some(entry) { return entry }
     }
+    fail LoadError.MissingLibrary
 }
 
 /// The same from a library of your choice.

@@ -1,0 +1,24 @@
+/// Shared-library probe entry point exercising `bgpu.Instance.try_backend` for Vulkan and OpenGL ES.
+namespace bgpu_info
+
+/// Probes Vulkan and OpenGL ES independently via `bgpu.Instance.try_backend` and returns the
+/// combined `bgpu_types.Backends` bitmask of initialized backends.
+@export("bgpu_probe_backends")
+pub fn probe_backends() -> u8 {
+    provide { std.Unsafe } {
+        provide { bgpu.Gpu, std.Log.Null } {
+            let active: u32 = 0
+            let vk: Option<bgpu.Instance> = try { .Some(bgpu.Instance.try_backend(.Vulkan)?) } catch { bgpu.Error { .. } => .None }
+            if move vk is .Some(inst) {
+                active = active | inst.active_backends()
+                inst.close()
+            }
+            let gl: Option<bgpu.Instance> = try { .Some(bgpu.Instance.try_backend(.Gl)?) } catch { bgpu.Error { .. } => .None }
+            if move gl is .Some(inst) {
+                active = active | inst.active_backends()
+                inst.close()
+            }
+            (active & 0xFF).to_u8()
+        }
+    }
+}

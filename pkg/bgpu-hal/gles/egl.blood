@@ -13,6 +13,7 @@ const EGL_GL_COLORSPACE_SRGB_KHR: i32 = 0x3089
     display: bgpu_gl.EglDisplay = bgpu_gl.EglDisplay {}
     raw: bgpu_gl.EglContext = bgpu_gl.EglContext {}
     pbuffer: bgpu_gl.EglSurface = bgpu_gl.EglSurface {}
+    sem: PosixSem = PosixSem {}
 }
 
 fn EglContext.set_current(e: EglContext, surface: bgpu_gl.EglSurface) -> bool needs { bgpu_hal.Gpu } { e.calls.make_current(e.display, surface, surface, e.raw) != 0 }
@@ -87,6 +88,8 @@ fn wayland_display_path(is_1_5: bool, extensions: str) -> Option<WaylandDisplayP
     is_1_5: bool = false
     /// Turning the conversion to sRGB on and off is an error in OpenGL ES without an extension.
     has_srgb_control: bool = false
+    /// Running on Android or OpenHarmony (shares `std.os.Os.Linux` in Blood).
+    is_android: bool = false
     wayland: WaylandEgl = WaylandEgl {}
 }
 
@@ -99,7 +102,9 @@ fn WaylandEgl.load(l: bgpu_gl.DynamicLibrary) -> WaylandEgl needs { bgpu_hal.Gpu
 
 struct EglInstance {
     library: bgpu_gl.DynamicLibrary
+    gles_library: Option<bgpu_gl.DynamicLibrary> = .None
     wayland_library: Option<bgpu_gl.DynamicLibrary> = .None
+    sem_library: Option<bgpu_gl.DynamicLibrary> = .None
     context: AdapterContext
     platform: EglPlatform
 }
@@ -169,6 +174,8 @@ priv fn choose_platform(display: Option<bgpu_types.RawDisplayHandle>, extensions
             .Some(.Xcb { connection: native, screen }) => if extensions.contains("EGL_EXT_platform_xcb") {
                 return .Some(PlatformChoice { platform: PLATFORM_XCB, native, attributes: [PLATFORM_XCB_SCREEN, screen.to_u64(), end], kind: .X11, name: "XCB" })
             },
+            // Android and OpenHarmony use the default EGL display rather than surfaceless.
+            .Some(.Android) | .Some(.Ohos) => return .None,
             _ => (),
         }
         if extensions.contains("EGL_MESA_platform_surfaceless") {
@@ -179,14 +186,87 @@ priv fn choose_platform(display: Option<bgpu_types.RawDisplayHandle>, extensions
 }
 
 // EGL gives every instance in the program the same display for the same connection, and the first that ends it ends it for
-// all. So a named semaphore of the system, which any instance can find, has how many use it.
+// all on desktop Linux. A named POSIX semaphore counts users when `sem_open` is available via `dlsym`.
+// Android Bionic omits POSIX named semaphores and internally refcounts `eglInitialize`/`eglTerminate`, so when `sem_open`
+// is absent we skip semaphore tracking and let `eglTerminate` balance directly.
 
 priv const O_CREAT: i32 = 0x40
 
-priv fn display_counter(display: bgpu_gl.EglDisplay) -> bgpu_vk.Ptr needs { bgpu_hal.Gpu } {
-    if !(std.os.target() is std.os.Os.Linux) { return bgpu_vk.Ptr {} }
+@derive(Copy) priv struct PosixSem {
+    open: u64 = 0
+    post: u64 = 0
+    trywait: u64 = 0
+    getvalue: u64 = 0
+    close: u64 = 0
+    unlink: u64 = 0
+}
+
+priv fn posix_sem_is_available(s: PosixSem) -> bool {
+    s.open != 0 && s.post != 0 && s.trywait != 0 && s.getvalue != 0 && s.close != 0 && s.unlink != 0
+}
+
+priv fn PosixSem.is_available(s: PosixSem) -> bool { posix_sem_is_available(s) }
+
+priv fn PosixSem.from_default() -> PosixSem needs { bgpu_hal.Gpu } {
+    PosixSem {
+        open: bgpu_vk.SystemLibrary.default_symbol(c"sem_open"),
+        post: bgpu_vk.SystemLibrary.default_symbol(c"sem_post"),
+        trywait: bgpu_vk.SystemLibrary.default_symbol(c"sem_trywait"),
+        getvalue: bgpu_vk.SystemLibrary.default_symbol(c"sem_getvalue"),
+        close: bgpu_vk.SystemLibrary.default_symbol(c"sem_close"),
+        unlink: bgpu_vk.SystemLibrary.default_symbol(c"sem_unlink"),
+    }
+}
+
+priv fn PosixSem.from_library(l: bgpu_gl.DynamicLibrary) -> PosixSem needs { bgpu_hal.Gpu } {
+    PosixSem {
+        open: l.symbol(c"sem_open"),
+        post: l.symbol(c"sem_post"),
+        trywait: l.symbol(c"sem_trywait"),
+        getvalue: l.symbol(c"sem_getvalue"),
+        close: l.symbol(c"sem_close"),
+        unlink: l.symbol(c"sem_unlink"),
+    }
+}
+
+/// Resolves POSIX named semaphore entry points, retaining any fallback library handle `L`
+/// until the caller closes it after the last semaphore call. Closes `L` immediately if the
+/// fallback library does not provide all 6 symbols.
+priv fn resolve_posix_sem<L>(
+    default_sem: PosixSem,
+    open_fallback: || -> Option<L> from { open_fallback },
+    read_fallback: |L| -> PosixSem from { read_fallback },
+    close_fallback: |move L| from { close_fallback },
+) -> (PosixSem, Option<L>) {
+    if posix_sem_is_available(default_sem) { return (default_sem, .None) }
+    if open_fallback() is .Some(lib) {
+        let pt = read_fallback(lib)
+        if posix_sem_is_available(pt) { return (pt, .Some(move lib)) }
+        close_fallback(move lib)
+    }
+    (PosixSem {}, .None)
+}
+
+/// Loads POSIX named semaphore entry points dynamically via `dlsym`.
+/// Returns the function table and an optional `libpthread.so.0` handle that the caller must
+/// keep open until after the last semaphore call (`EglContext.terminate`).
+priv fn PosixSem.load() -> (PosixSem, Option<bgpu_gl.DynamicLibrary>) needs { bgpu_hal.Gpu } {
+    if !(std.os.target() is std.os.Os.Linux) { return (PosixSem {}, .None) }
+    // Older glibc (< 2.34) keeps POSIX named semaphores in `libpthread.so.0`.
+    resolve_posix_sem(
+        PosixSem.from_default(),
+        || -> Option<bgpu_gl.DynamicLibrary> { bgpu_gl.DynamicLibrary.open("libpthread.so.0") },
+        |lib: bgpu_gl.DynamicLibrary| -> PosixSem { PosixSem.from_library(lib) },
+        |move lib: bgpu_gl.DynamicLibrary| { lib.close() },
+    )
+}
+
+priv fn sem_is_valid(p: bgpu_vk.Ptr) -> bool { !p.is_null() && p.addr != u64.MAX }
+
+priv fn display_counter(sem: PosixSem, display: bgpu_gl.EglDisplay) -> bgpu_vk.Ptr needs { bgpu_hal.Gpu } {
+    if !(std.os.target() is std.os.Os.Linux) || !sem.is_available() { return bgpu_vk.Ptr {} }
     let name = counter_name(display)
-    let found = System.sem_open(bgpu_gl.CStrPtr { addr: bgpu_gl.At.bytes(name).addr }, O_CREAT, 0x180, 0)
+    let found = System.sem_open(sem.open, bgpu_gl.CStrPtr { addr: bgpu_gl.At.bytes(name).addr }, O_CREAT, 0x180, 0)
     bgpu_gl.keep(name)
     found
 }
@@ -198,27 +278,27 @@ priv fn counter_name(display: bgpu_gl.EglDisplay) -> Vec<u8> needs { bgpu_hal.Gp
     bgpu_gl.zero_ended("/bgpu-egl-$process-${digits.to_str() ?? ""}")
 }
 
-priv fn count_display(display: bgpu_gl.EglDisplay) needs { bgpu_hal.Gpu } {
-    if std.os.target() is std.os.Os.Linux {
-        let counter = display_counter(display)
-        if counter.is_null() { return }
-        let _ = System.sem_post(counter)
-        let _ = System.sem_close(counter)
+priv fn count_display(e: EglContext) needs { bgpu_hal.Gpu } {
+    if std.os.target() is std.os.Os.Linux && e.sem.is_available() {
+        let counter = display_counter(e.sem, e.display)
+        if !sem_is_valid(counter) { return }
+        let _ = System.sem_post(e.sem.post, counter)
+        let _ = System.sem_close(e.sem.close, counter)
     }
 }
 
 /// Counts one user less of a display, and ends it if that was the last.
 priv fn EglContext.terminate(e: EglContext) needs { bgpu_hal.Gpu } {
-    if std.os.target() is std.os.Os.Linux {
-        let counter = display_counter(e.display)
-        if !counter.is_null() {
-            let _ = System.sem_trywait(counter)
+    if std.os.target() is std.os.Os.Linux && e.sem.is_available() {
+        let counter = display_counter(e.sem, e.display)
+        if sem_is_valid(counter) {
+            let _ = System.sem_trywait(e.sem.trywait, counter)
             let left: [i32; 1] = [0]
-            let _ = System.sem_getvalue(counter, mut left)
-            let _ = System.sem_close(counter)
+            let _ = System.sem_getvalue(e.sem.getvalue, counter, mut left)
+            let _ = System.sem_close(e.sem.close, counter)
             if left[0] > 0 { return }
             let name = counter_name(e.display)
-            let _ = System.sem_unlink(bgpu_gl.CStrPtr { addr: bgpu_gl.At.bytes(name).addr })
+            let _ = System.sem_unlink(e.sem.unlink, bgpu_gl.CStrPtr { addr: bgpu_gl.At.bytes(name).addr })
             bgpu_gl.keep(name)
         }
     }
@@ -324,7 +404,7 @@ priv fn EglContext.config_with_depth(e: EglContext, attributes: Vec<i32>) -> bgp
 /// The best configuration, and whether it can present to a window of `kind`. Each tier asks for all
 /// that the ones before it do, but a context which needs no surface can do without pbuffers, which
 /// some Wayland drivers lack.
-priv fn EglContext.choose_config(e: EglContext, srgb: SrgbKind, is_surfaceless: bool, kind: WindowKind) -> (bgpu_gl.EglConfig, bool) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+priv fn EglContext.choose_config(e: EglContext, srgb: SrgbKind, is_surfaceless: bool, kind: WindowKind, is_android: bool = false) -> (bgpu_gl.EglConfig, bool) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
     let alpha = srgb != SrgbKind.None
     for back in 0..CONFIG_TIERS.len() {
         let tier = CONFIG_TIERS.len() - 1 - back
@@ -338,7 +418,7 @@ priv fn EglContext.choose_config(e: EglContext, srgb: SrgbKind, is_surfaceless: 
             continue
         }
         if tier == 1 { std.Log.info("EGL says it can present to the window but not natively") }
-        return (config, tier >= presentable_tier(kind))
+        return (config, tier >= presentable_tier(kind, is_android))
     }
     fail bgpu_hal.InstanceError { message: "unable to find an acceptable EGL framebuffer configuration" }
 }
@@ -391,7 +471,7 @@ priv fn EglContext.open(mut e: EglContext, mut p: EglPlatform, version: (i32, i3
         p.swap_with_damage = e.calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglSwapBuffersWithDamageEXT")).addr
     }
     let is_surfaceless = is_1_5 || extensions.contains("EGL_KHR_surfaceless_context")
-    let (config, supports_native_window) = e.choose_config(p.srgb_kind, is_surfaceless, p.kind)?
+    let (config, supports_native_window) = e.choose_config(p.srgb_kind, is_surfaceless, p.kind, p.is_android)?
     p.config = config
     p.supports_native_window = supports_native_window
 
@@ -459,6 +539,41 @@ priv fn open_egl() -> Option<bgpu_gl.DynamicLibrary> needs { bgpu_hal.Gpu } {
     if found is .Some { found } else { bgpu_gl.DynamicLibrary.open("libEGL.so") }
 }
 
+/// The OpenGL ES library names to try in order when `eglGetProcAddress` does not return core
+/// GLES entry points (e.g. Android without `EGL_KHR_get_all_proc_addresses`).
+fn gles_library_names(os: std.os.Os) -> Vec<str> {
+    match os {
+        .Linux => ["libGLESv3.so", "libGLESv2.so", "libGLESv2.so.2"],
+        .Windows => ["libGLESv2.dll"],
+        .MacOs => ["libGLESv2.dylib"],
+        _ => [],
+    }
+}
+
+priv fn open_gles() -> Option<bgpu_gl.DynamicLibrary> needs { bgpu_hal.Gpu } {
+    for name in gles_library_names(std.os.target()) {
+        if bgpu_gl.DynamicLibrary.open(name) is .Some(l) { return .Some(l) }
+    }
+    .None
+}
+
+priv fn detect_android(display: Option<bgpu_types.RawDisplayHandle>) -> bool needs { bgpu_hal.Gpu } {
+    if display is .Some(.Android) | .Some(.Ohos) { return true }
+    if !(std.os.target() is std.os.Os.Linux) { return false }
+    if bgpu_gl.DynamicLibrary.if_loaded("libandroid.so") is .Some { return true }
+    if bgpu_gl.DynamicLibrary.open("libandroid.so") is .Some(lib) {
+        lib.close()
+        return true
+    }
+    false
+}
+
+/// Resolves a GL symbol by returning `primary` (`eglGetProcAddress`) when non-zero, otherwise
+/// calling `fallback` (`dlsym` on `libGLESv3.so` / `libGLESv2.so`).
+fn resolve_gl_proc(primary: u64, fallback: || -> u64 from { fallback }) -> u64 {
+    if primary != 0 { primary } else { fallback() }
+}
+
 /// Loads EGL, chooses a display and makes a context on it.
 fn EglInstance.init(desc: bgpu_hal.InstanceDescriptor) -> EglInstance needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
     let .Some(library) = open_egl() else { fail bgpu_hal.InstanceError { message: "unable to open libEGL" } }
@@ -467,7 +582,9 @@ fn EglInstance.init(desc: bgpu_hal.InstanceDescriptor) -> EglInstance needs { bg
         library.close()
         fail bgpu_hal.InstanceError { message: "unable to open libEGL: it is older than EGL 1.4" }
     }
-    let e = EglContext { calls }
+    let (sem, sem_library) = PosixSem.load()
+    let e = EglContext { calls, sem }
+    let gles_library = open_gles()
     let wayland: Option<bgpu_gl.DynamicLibrary> = .None
     let is_counted = false
     try {
@@ -475,7 +592,7 @@ fn EglInstance.init(desc: bgpu_hal.InstanceDescriptor) -> EglInstance needs { bg
         // Null if EGL cannot say anything without a display.
         let ext_str = calls.query_string(bgpu_gl.EglDisplay {}, bgpu_gl.EGL_EXTENSIONS).to_str()
         let extensions = ext_str.split(" ")
-        let p = EglPlatform { is_1_5: calls.version() >= 15 }
+        let p = EglPlatform { is_1_5: calls.version() >= 15, is_android: detect_android(desc.display) }
         let wayland_choice: Option<(u64, WaylandDisplayPath)> = match desc.display {
             .Some(.Wayland { display: native }) => match wayland_display_path(p.is_1_5, ext_str) {
                 .Some(path) => .Some((native, path)),
@@ -520,7 +637,7 @@ fn EglInstance.init(desc: bgpu_hal.InstanceDescriptor) -> EglInstance needs { bg
             wayland = bgpu_gl.DynamicLibrary.open("libwayland-egl.so.1")
             if wayland is .Some(l) { p.wayland = WaylandEgl.load(l) }
         }
-        count_display(e.display)
+        count_display(e)
         is_counted = true
         // EGL tries one thing after another, and what does not work on the way to a context is no error. So it is only heard
         // if there is none in the end.
@@ -540,12 +657,14 @@ fn EglInstance.init(desc: bgpu_hal.InstanceDescriptor) -> EglInstance needs { bg
         let context = AdapterContext { kind: .Egl, egl: e }
         if std.os.target() is std.os.Os.Windows { context.windows = bgpu_gl.Windows.load() ?? bgpu_gl.Windows {} }
         context.init_lock()
-        EglInstance { library, wayland_library: wayland, context, platform: p }
+        EglInstance { library, gles_library, wayland_library: wayland, sem_library, context, platform: p }
     } catch {
         x => {
             e.destroy()
             if is_counted { e.terminate() }
+            if sem_library is .Some(l) { l.close() }
             if wayland is .Some(l) { l.close() }
+            if gles_library is .Some(l) { l.close() }
             library.close()
             fail x
         }
@@ -558,19 +677,26 @@ priv fn EglContext.destroy(e: EglContext) needs { bgpu_hal.Gpu } {
 }
 
 fn EglInstance.close(move i: EglInstance) needs { bgpu_hal.Gpu } {
-    let EglInstance { library, wayland_library, context, .. } = move i
+    let EglInstance { library, gles_library, wayland_library, sem_library, context, .. } = move i
     context.egl.destroy()
     context.egl.terminate()
     context.free_lock()
     if std.os.target() is std.os.Os.Windows { context.windows.close() }
+    if sem_library is .Some(l) { l.close() }
     if wayland_library is .Some(l) { l.close() }
+    if gles_library is .Some(l) { l.close() }
     library.close()
 }
 
 /// Loads the functions of the context and sets it up. `.None` if the driver gives none.
 fn EglInstance.load(i: EglInstance, flags: u32) -> Option<bgpu_gl.Context> needs { bgpu_hal.Gpu, std.Log } {
     let calls = i.context.egl.calls
-    let gl = bgpu_gl.Context.load(|name: std.ffi.CStr| -> u64 { calls.get_proc_address(bgpu_gl.CStrPtr.of(name)).addr })?
+    let gles_lib = i.gles_library
+    let gl = bgpu_gl.Context.load(|name: std.ffi.CStr| -> u64 {
+        resolve_gl_proc(calls.get_proc_address(bgpu_gl.CStrPtr.of(name)).addr, || -> u64 {
+            if gles_lib is .Some(lib) { lib.symbol(name) } else { 0 }
+        })
+    })?
     // Unlike OpenGL ES, desktop OpenGL converts to sRGB only when it is told to.
     if i.platform.srgb_kind != SrgbKind.None && has_srgb_control(gl) { gl.gl.enable(bgpu_gl.FRAMEBUFFER_SRGB) }
     if flags & bgpu_types.InstanceFlags.VALIDATION != 0 { listen(gl) }

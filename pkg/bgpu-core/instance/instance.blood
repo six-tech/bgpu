@@ -49,6 +49,17 @@ fn close_instance(move link: std.sync.Shared<std.sync.Mutex<InstanceState>>) nee
 /// `InstanceFlags` bits.
 pub fn Instance.flags(i: Instance) -> u32 { std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> u32 { s.flags }) }
 
+/// The `Backends` bitmask of live HAL backends initialized in this instance.
+pub fn Instance.active_backends(i: Instance) -> u32 {
+    std.sync.Shared.with_mutex(i.link, |mut s: InstanceState| -> u32 {
+        let bits: u32 = 0
+        for k in 0..s.backends.len() {
+            bits = bits | bgpu_types.Backends.from_backend(s.backends[k].backend().to_types())
+        }
+        bits
+    })
+}
+
 /// The adapters of `backends` (`Backends` bits), in no order of preference.
 pub fn Instance.enumerate_adapters(i: Instance, backends: u32, apply_limit_buckets: bool) -> Vec<Adapter> needs { bgpu_hal.Gpu, std.Log } {
     try { i.request_adapters(AdapterRequest { apply_limit_buckets }, backends)? } catch { bgpu_types.RequestAdapterError.NotFound { .. } | bgpu_types.RequestAdapterError.EnvNotSet => Vec.new_linear() }
