@@ -1,0 +1,307 @@
+/// Live bidirectional Windows D3D12 <-> D3D11 shared texture & shared fence GPU round-trip test.
+///
+/// Keeps all `d3d11.dll` COM bindings strictly inside `bgpu-gpu-tests` (zero D3D11 bindings in `pkg/bgpu-d3d12`).
+namespace bgpu_gpu_tests
+
+priv shareable extern service D3d11 {
+    @indirect fn create_device(
+        fp: u64, adapter: u64, driver_type: u32, software: u64, flags: u32,
+        feature_levels: bgpu_d3d12.Ptr, feature_level_count: u32, sdk_version: u32,
+        mut out_device: u64, mut out_feature_level: u32, mut out_context: u64,
+    ) -> bgpu_d3d12.HRESULT
+    @indirect fn create_texture_2d(fp: u64, this: u64, desc: D3d11Texture2dDesc, initial_data: bgpu_d3d12.Ptr, mut out: u64) -> bgpu_d3d12.HRESULT
+    @indirect fn open_shared_resource1(fp: u64, this: u64, handle: bgpu_d3d12.HANDLE, iid: bgpu_d3d12.GUID, mut out: u64) -> bgpu_d3d12.HRESULT
+    @indirect fn open_shared_fence(fp: u64, this: u64, handle: bgpu_d3d12.HANDLE, iid: bgpu_d3d12.GUID, mut out: u64) -> bgpu_d3d12.HRESULT
+    @indirect fn map(fp: u64, this: u64, resource: u64, subresource: u32, map_type: u32, map_flags: u32, mut mapped: D3d11MappedSubresource) -> bgpu_d3d12.HRESULT
+    @indirect fn unmap(fp: u64, this: u64, resource: u64, subresource: u32)
+    @indirect fn copy_resource(fp: u64, this: u64, dst: u64, src: u64)
+    @indirect fn flush(fp: u64, this: u64)
+    @indirect fn signal(fp: u64, this: u64, fence: u64, value: u64) -> bgpu_d3d12.HRESULT
+    @indirect fn wait(fp: u64, this: u64, fence: u64, value: u64) -> bgpu_d3d12.HRESULT
+}
+
+@derive(Copy) @repr(C) priv struct D3d11Texture2dDesc {
+    width: u32 = 0
+    height: u32 = 0
+    mip_levels: u32 = 1
+    array_size: u32 = 1
+    format: bgpu_d3d12.DXGI_FORMAT = bgpu_d3d12.DXGI_FORMAT_UNKNOWN
+    sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC = bgpu_d3d12.DXGI_SAMPLE_DESC { count: 1, quality: 0 }
+    usage: u32 = 0
+    bind_flags: u32 = 0
+    cpu_access_flags: u32 = 0
+    misc_flags: u32 = 0
+}
+
+@derive(Copy) @repr(C) priv struct D3d11MappedSubresource {
+    p_data: bgpu_d3d12.Ptr = bgpu_d3d12.Ptr {}
+    row_pitch: u32 = 0
+    depth_pitch: u32 = 0
+}
+
+priv const IID_ID3D11_DEVICE1: bgpu_d3d12.GUID = bgpu_d3d12.GUID {
+    data1: 0xa04bfb29, data2: 0x08ef, data3: 0x43d6, data4: [0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86],
+}
+priv const IID_ID3D11_DEVICE5: bgpu_d3d12.GUID = bgpu_d3d12.GUID {
+    data1: 0x8ffde202, data2: 0xa0e7, data3: 0x45df, data4: [0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0],
+}
+priv const IID_ID3D11_DEVICE_CONTEXT4: bgpu_d3d12.GUID = bgpu_d3d12.GUID {
+    data1: 0x917600da, data2: 0xf58c, data3: 0x4c33, data4: [0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24],
+}
+priv const IID_ID3D11_TEXTURE2D: bgpu_d3d12.GUID = bgpu_d3d12.GUID {
+    data1: 0x6f15aaf2, data2: 0xd208, data3: 0x4e89, data4: [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c],
+}
+priv const IID_ID3D11_FENCE: bgpu_d3d12.GUID = bgpu_d3d12.GUID {
+    data1: 0xaffde9d1, data2: 0x1df7, data3: 0x4bb7, data4: [0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80],
+}
+
+priv const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20
+priv const D3D11_SDK_VERSION: u32 = 7
+priv const D3D11_USAGE_STAGING: u32 = 3
+priv const D3D11_CPU_ACCESS_READ: u32 = 0x20000
+priv const D3D11_MAP_READ: u32 = 1
+
+priv fn d3d11_release(obj: u64) needs { Test } {
+    if obj != 0 { let _ = bgpu_d3d12.release_object(obj) }
+}
+
+priv fn d3d11_qi(obj: u64, iid: bgpu_d3d12.GUID, what: str) -> u64 needs { Test } {
+    let out: u64 = 0
+    let hr = bgpu_d3d12.Unknown.query_interface(bgpu_d3d12.Table.slot(obj, 0), obj, iid, mut out)
+    if !hr.is_ok() || out == 0 { give_up("QueryInterface($what) failed: ${hr.text()}") }
+    out
+}
+
+priv fn check_hr(hr: bgpu_d3d12.HRESULT, what: str) needs { Test } {
+    if !hr.is_ok() { give_up("$what failed: ${hr.text()}") }
+}
+
+priv fn clear_shared_texture(c: Context, view: bgpu.TextureView, color: bgpu_types.Color, wait_fence: bgpu_hal.Fence, wait_val: u64, signal_fence: bgpu_hal.Fence, signal_val: u64) needs { Test } {
+    let enc = c.device.create_command_encoder()
+    let pass = enc.begin_render_pass(color_attachments: [.Some(bgpu.RenderPassColorAttachment {
+        view,
+        ops: .{ load: .Clear(color), store: .Store },
+    })])
+    pass.end(mut enc)
+    c.device.with_hal(|mut x: bgpu_core.Locked| {
+        if wait_val > 0 { bgpu_hal.dx12.add_wait_fence(x.gear[0].queue, bgpu_hal.dx12.raw_fence(wait_fence), wait_val) }
+        bgpu_hal.dx12.add_signal_fence(x.gear[0].queue, bgpu_hal.dx12.raw_fence(signal_fence), signal_val)
+    })
+    submit(c, move enc)
+}
+
+priv fn d3d11_readback_and_check(
+    ctx: u64, ctx4: u64, shared_tex: u64, staging: u64, shared_fence: u64,
+    wait_val: u64, signal_val: u64, expected: [u8; 4], label: str,
+) needs { Test } {
+    check_hr(D3d11.wait(bgpu_d3d12.Table.slot(ctx4, 148), ctx4, shared_fence, wait_val), "$label: ID3D11DeviceContext4::Wait($wait_val)")
+    D3d11.copy_resource(bgpu_d3d12.Table.slot(ctx, 47), ctx, staging, shared_tex)
+    check_hr(D3d11.signal(bgpu_d3d12.Table.slot(ctx4, 147), ctx4, shared_fence, signal_val), "$label: ID3D11DeviceContext4::Signal($signal_val)")
+    D3d11.flush(bgpu_d3d12.Table.slot(ctx, 111), ctx)
+
+    let mapped = D3d11MappedSubresource {}
+    check_hr(D3d11.map(bgpu_d3d12.Table.slot(ctx, 14), ctx, staging, 0, D3D11_MAP_READ, 0, mut mapped), "$label: ID3D11DeviceContext::Map")
+    defer D3d11.unmap(bgpu_d3d12.Table.slot(ctx, 15), ctx, staging, 0)
+    check(!mapped.p_data.is_null() && mapped.row_pitch >= 16, "$label: valid mapped subresource")
+
+    let row_buf: [u8; 16] = [0; 16]
+    let want_row: [u8; 16] = [
+        expected[0], expected[1], expected[2], expected[3],
+        expected[0], expected[1], expected[2], expected[3],
+        expected[0], expected[1], expected[2], expected[3],
+        expected[0], expected[1], expected[2], expected[3],
+    ]
+    for row in 0u64..4u64 {
+        mapped.p_data.add(row * mapped.row_pitch.to_u64()).download_u8(mut row_buf)
+        check_list(row_buf, want_row, "$label row $row BGRA pixels")
+    }
+}
+
+priv fn dx12_d3d11_shared_texture_and_fence(c: Context) needs { Test } {
+    // 1. Verify adapter_luid == device_luid == request_adapters(dx12_luid).
+    let .Some(a_luid) = bgpu_hal.dx12.adapter_luid(c.adapter.as_hal()) else {
+        give_up("adapter_luid returned .None on DX12 adapter")
+        return
+    }
+    let d_luid = c.device.with_hal(|mut x: bgpu_core.Locked| -> Option<u64> { bgpu_hal.dx12.device_luid(x.gear[0].hal) })
+    check(d_luid is .Some(v) && v == a_luid && a_luid != 0, "adapter_luid matches non-zero device_luid")
+
+    let matched = try { c.instance.request_adapters(.{ dx12_luid: .Some(a_luid) })? } catch { e => {
+        give_up("request_adapters(dx12_luid) failed: ${e.message}")
+        return
+    } }
+    check_same(matched.len_linear(), 1, "dx12_luid adapter match count")
+    check(bgpu_hal.dx12.adapter_luid(matched[0].as_hal()) == .Some(a_luid), "matched adapter carries requested LUID")
+    matched.drain_with(|move a: bgpu.Adapter| { a.close() })
+
+    // 2. Create 4x4 Bgra8Unorm shared texture + NT handle, and wrap into bgpu.Texture.
+    let size = bgpu_types.Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }
+    let empty_formats: [bgpu_types.TextureFormat; 0] = []
+    let hal_tex_desc = bgpu_hal.TextureDescriptor {
+        label: .Some("dx12_d3d11_shared_tex"),
+        size,
+        format: .Bgra8Unorm,
+        usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC,
+        view_formats: empty_formats,
+    }
+    let created_tex = c.device.with_hal(|mut x: bgpu_core.Locked| -> Result<(bgpu_hal.Texture, bgpu_d3d12.HANDLE), bgpu_hal.DeviceError> {
+        try { bgpu_hal.dx12.create_shared_texture(x.gear[0].hal, hal_tex_desc)? }
+    })
+    let (hal_tex, tex_handle) = match created_tex {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            give_up("create_shared_texture failed: ${e.text()}")
+            return
+        }
+    }
+    check(!tex_handle.is_null(), "shared texture NT handle is non-null")
+
+    let bgpu_tex_desc = bgpu_types.TextureDescriptor {
+        label: "dx12_d3d11_shared_tex",
+        size,
+        format: .Bgra8Unorm,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC,
+    }
+    let texture = c.device.create_texture_from_hal(hal_tex, bgpu_tex_desc, bgpu_types.TextureUses.UNINITIALIZED, true)
+    let view = c.device.create_view(texture)
+
+    // 3. Create shared fence + NT handle.
+    let created_fence = c.device.with_hal(|mut x: bgpu_core.Locked| -> Result<(bgpu_hal.Fence, bgpu_d3d12.HANDLE), bgpu_hal.DeviceError> {
+        try {
+            let f = x.gear[0].hal.create_fence()?
+            let h = try { bgpu_hal.dx12.create_shared_fence_handle(x.gear[0].hal, f)? } catch { e => {
+                x.gear[0].hal.destroy_fence(f)
+                fail e
+            } }
+            (f, h)
+        }
+    })
+    let (hal_fence, fence_handle) = match created_fence {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            c.device.drop(view)
+            c.device.destroy(texture)
+            c.device.drop(texture)
+            c.device.with_hal(|mut x: bgpu_core.Locked| { bgpu_hal.dx12.close_shared_handle(x.gear[0].hal, tex_handle) })
+            give_up("create_fence / create_shared_fence_handle failed: ${e.text()}")
+            return
+        }
+    }
+    check(!fence_handle.is_null(), "shared fence NT handle is non-null")
+
+    // Verify DX12-side open_shared_texture & open_shared_fence round-trip cleanly too.
+    let opened_res = c.device.with_hal(|mut x: bgpu_core.Locked| -> Result<(), bgpu_hal.DeviceError> {
+        try {
+            let dup_tex = bgpu_hal.dx12.open_shared_texture(x.gear[0].hal, tex_handle, .Bgra8Unorm, .D2, size)?
+            x.gear[0].hal.destroy_texture(dup_tex)
+            let dup_fence = bgpu_hal.dx12.open_shared_fence(x.gear[0].hal, fence_handle)?
+            x.gear[0].hal.destroy_fence(dup_fence)
+        }
+    })
+    if opened_res is .Err(e) { give_up("open_shared_texture / open_shared_fence failed on DX12: ${e.text()}") }
+
+    // 4. Open D3D11 on the exact same DXGI adapter and run 2-frame bidirectional interop.
+    let dll = try { bgpu_d3d12.open_library("d3d11.dll")? } catch { e => {
+        give_up("open_library(d3d11.dll) failed: ${e.library}")
+        return
+    } }
+    {
+        defer bgpu_d3d12.close_library(dll)
+
+        let create_fp = bgpu_d3d12.function(dll, c"D3D11CreateDevice")
+        check(create_fp != 0, "D3D11CreateDevice exported from d3d11.dll")
+
+        let d3d11_dev: u64 = 0
+        let d3d11_ctx: u64 = 0
+        let fl: u32 = 0
+        let raw_adapter = bgpu_hal.dx12.raw_adapter(c.adapter.as_hal())
+        check_hr(
+            D3d11.create_device(create_fp, raw_adapter.raw, 0, 0, D3D11_CREATE_DEVICE_BGRA_SUPPORT, bgpu_d3d12.Ptr {}, 0, D3D11_SDK_VERSION, mut d3d11_dev, mut fl, mut d3d11_ctx),
+            "D3D11CreateDevice",
+        )
+        defer d3d11_release(d3d11_dev)
+        defer d3d11_release(d3d11_ctx)
+
+        let d3d11_dev1 = d3d11_qi(d3d11_dev, IID_ID3D11_DEVICE1, "ID3D11Device1")
+        defer d3d11_release(d3d11_dev1)
+        let d3d11_dev5 = d3d11_qi(d3d11_dev, IID_ID3D11_DEVICE5, "ID3D11Device5")
+        defer d3d11_release(d3d11_dev5)
+        let d3d11_ctx4 = d3d11_qi(d3d11_ctx, IID_ID3D11_DEVICE_CONTEXT4, "ID3D11DeviceContext4")
+        defer d3d11_release(d3d11_ctx4)
+
+        let d3d11_tex: u64 = 0
+        check_hr(D3d11.open_shared_resource1(bgpu_d3d12.Table.slot(d3d11_dev1, 48), d3d11_dev1, tex_handle, IID_ID3D11_TEXTURE2D, mut d3d11_tex), "OpenSharedResource1")
+        defer d3d11_release(d3d11_tex)
+
+        let d3d11_fence: u64 = 0
+        check_hr(D3d11.open_shared_fence(bgpu_d3d12.Table.slot(d3d11_dev5, 67), d3d11_dev5, fence_handle, IID_ID3D11_FENCE, mut d3d11_fence), "OpenSharedFence")
+        defer d3d11_release(d3d11_fence)
+
+        let staging_desc = D3d11Texture2dDesc {
+            width: 4, height: 4, mip_levels: 1, array_size: 1,
+            format: bgpu_d3d12.DXGI_FORMAT_B8G8R8A8_UNORM,
+            usage: D3D11_USAGE_STAGING,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ,
+        }
+        let staging: u64 = 0
+        check_hr(D3d11.create_texture_2d(bgpu_d3d12.Table.slot(d3d11_dev, 5), d3d11_dev, staging_desc, bgpu_d3d12.Ptr {}, mut staging), "CreateTexture2D (staging)")
+        defer d3d11_release(staging)
+
+        // Frame 1: D3D12 clears to (r: 0.2, g: 0.6, b: 1.0, a: 1.0) -> BGRA [255, 153, 51, 255], signals 1; D3D11 waits 1, copies, signals 2.
+        clear_shared_texture(c, view, bgpu_types.Color { r: 0.2, g: 0.6, b: 1.0, a: 1.0 }, hal_fence, 0, hal_fence, 1)
+        d3d11_readback_and_check(d3d11_ctx, d3d11_ctx4, d3d11_tex, staging, d3d11_fence, 1, 2, [255u8, 153, 51, 255], "frame 1")
+
+        // Back on D3D12: wait for D3D11 signal 2, guarding against device-removed u64.MAX.
+        let wait2 = c.device.with_hal(|mut x: bgpu_core.Locked| -> Result<(bool, u64), bgpu_hal.DeviceError> {
+            try {
+                let ok = x.gear[0].hal.wait(hal_fence, 2, .Some(std.time.millis(5000)))?
+                let v = x.gear[0].hal.get_fence_value(hal_fence)?
+                (ok, v)
+            }
+        })
+        match wait2 {
+            .Ok((waited2, val2)) => check(waited2 && val2 != std.u64.MAX && val2 >= 2, "D3D12 observes D3D11 shared fence signal 2"),
+            .Err(e) => give_up("D3D12 wait(2) failed: ${e.text()}"),
+        }
+
+        // Frame 2: D3D12 waits 2, clears green (r: 0.0, g: 1.0, b: 0.0, a: 1.0) -> BGRA [0, 255, 0, 255], signals 3; D3D11 waits 3, copies, signals 4.
+        clear_shared_texture(c, view, bgpu_types.Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }, hal_fence, 2, hal_fence, 3)
+        d3d11_readback_and_check(d3d11_ctx, d3d11_ctx4, d3d11_tex, staging, d3d11_fence, 3, 4, [0u8, 255, 0, 255], "frame 2")
+
+        let wait4 = c.device.with_hal(|mut x: bgpu_core.Locked| -> Result<(bool, u64), bgpu_hal.DeviceError> {
+            try {
+                let ok = x.gear[0].hal.wait(hal_fence, 4, .Some(std.time.millis(5000)))?
+                let v = x.gear[0].hal.get_fence_value(hal_fence)?
+                (ok, v)
+            }
+        })
+        match wait4 {
+            .Ok((waited4, val4)) => check(waited4 && val4 != std.u64.MAX && val4 >= 4, "D3D12 observes D3D11 shared fence signal 4"),
+            .Err(e) => give_up("D3D12 wait(4) failed: ${e.text()}"),
+        }
+
+        // Verify CPU-side signal_fence advances the shared fence cleanly.
+        let cpu_sig = c.device.with_hal(|mut x: bgpu_core.Locked| -> Result<u64, bgpu_hal.DeviceError> {
+            try {
+                bgpu_hal.dx12.signal_fence(hal_fence, 5)?
+                x.gear[0].hal.get_fence_value(hal_fence)?
+            }
+        })
+        match cpu_sig {
+            .Ok(v) => check(v != std.u64.MAX && v >= 5, "signal_fence advances shared fence to 5"),
+            .Err(e) => give_up("signal_fence(5) failed: ${e.text()}"),
+        }
+    }
+
+    // 5. Clean teardown on D3D12 after all D3D11 COM objects are released.
+    wait(c)
+    c.device.drop(view)
+    c.device.destroy(texture)
+    c.device.drop(texture)
+    wait(c)
+    c.device.with_hal(|mut x: bgpu_core.Locked| {
+        x.gear[0].hal.destroy_fence(hal_fence)
+        bgpu_hal.dx12.close_shared_handle(x.gear[0].hal, fence_handle)
+        bgpu_hal.dx12.close_shared_handle(x.gear[0].hal, tex_handle)
+    })
+}

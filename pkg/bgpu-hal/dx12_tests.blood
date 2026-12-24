@@ -57,6 +57,16 @@ test "names of sources cannot lead out of the folder" {
     assert sanitize_source_name("a/../b\\c:d e.wgsl") == "./a-..-b-c-d e.wgsl"
 }
 
+test "shared texture options control ALLOW_SIMULTANEOUS_ACCESS" {
+    let usage = bgpu_types.TextureUses.COLOR_TARGET
+    let default_flags = shared_texture_resource_flags(usage, SharedTextureOptions {})
+    assert default_flags.and(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).raw != 0
+    assert default_flags.and(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS).raw != 0
+    let exclusive_flags = shared_texture_resource_flags(usage, SharedTextureOptions { allow_simultaneous_access: false })
+    assert exclusive_flags.and(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).raw != 0
+    assert exclusive_flags.and(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS).raw == 0
+}
+
 /// `.None` where there is no Direct3D 12.
 priv fn test_instance() -> Option<bgpu_hal.Instance> needs { bgpu_hal.Gpu, std.Log } {
     let options = bgpu_types.BackendOptions {}

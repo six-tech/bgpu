@@ -27,6 +27,9 @@ priv fn open(path: str) -> u64 needs { Library, Table, At } fails { LoadError } 
     library
 }
 
+/// Loads a Windows library from the default search directories (`LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`).
+pub fn open_library(path: str) -> u64 needs { Library, Table, At } fails { LoadError } { open(path)? }
+
 /// Unloads a library. Nothing that came from it may be used again.
 pub fn close_library(library: u64) needs { Library } {
     if std.os.target() is std.os.Os.Windows { let _ = Library.free_library(library) }
