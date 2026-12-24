@@ -31,3 +31,18 @@ test "a pipeline cache that is not as it was" {
     assert changed(55, 100) == truncated && changed(55, 8) == PipelineCacheValidationError.Extended.text() && changed(63, 0) == corrupted
     assert (try { check_cache_data([1, 2], cache_adapter(1), CACHE_KEY)?; "ok" } catch { e => e.text() }) == truncated
 }
+
+test "gl_adapters_are_keyed_by_renderer_and_version" {
+    let base = bgpu_types.AdapterInfo { vendor: 0x00FE_EDFF, device: 0xFEFE, ..bgpu_types.AdapterInfo.new(.Other, .Gl) }
+    let llvmpipe = bgpu_types.AdapterInfo { name: "llvmpipe (LLVM 19.1.1, 128 bits)", driver_info: "4.5 (Core Profile) Mesa 25.0.7", ..base.clone() }
+    let .Some(header) = with_cache_header([], llvmpipe, CACHE_KEY) else { return assert false }
+    assert header[16] == 4 && header[17] == 254 && header[18] == 254 && header[19] == 254
+    assert (try { check_cache_data(header, llvmpipe, CACHE_KEY)?; "ok" } catch { e => e.text() }) == "ok"
+
+    let updated = bgpu_types.AdapterInfo { name: "llvmpipe (LLVM 19.1.1, 128 bits)", driver_info: "4.5 (Core Profile) Mesa 25.2.0", ..base.clone() }
+    let mismatch = PipelineCacheValidationError.DeviceMismatch.text()
+    assert (try { check_cache_data(header, updated, CACHE_KEY)?; "ok" } catch { e => e.text() }) == mismatch
+
+    let mali = bgpu_types.AdapterInfo { name: "Mali-G52", driver_info: "OpenGL ES 3.2 v1.r26p0", ..base }
+    assert (try { check_cache_data(header, mali, CACHE_KEY)?; "ok" } catch { e => e.text() }) == mismatch
+}

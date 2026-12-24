@@ -35,16 +35,16 @@ priv fn failed(what: str, e: bgpu_vk.Error) -> bgpu_hal.InstanceError {
     bgpu_hal.InstanceError { message: "$what: $name" }
 }
 
-/// The names of the extensions we want, of those the library or a layer has.
-fn wanted_extensions(entry: bgpu_vk.Entry, flags: u32) -> Vec<str> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
-    let found = extension_names(entry, bgpu_vk.CStrPtr {})?
+/// The instance extensions we ask for on `os` before filtering against what the loader reports.
+fn platform_wanted_extensions(os: std.os.Os, flags: u32) -> Vec<str> {
     let wanted: Vec<str> = []
     want(mut wanted, bgpu_vk.KHR_SURFACE_NAME)
-    match std.os.target() {
+    match os {
         .Linux => {
             want(mut wanted, bgpu_vk.KHR_XLIB_SURFACE_NAME)
             want(mut wanted, bgpu_vk.KHR_XCB_SURFACE_NAME)
             want(mut wanted, bgpu_vk.KHR_WAYLAND_SURFACE_NAME)
+            want(mut wanted, bgpu_vk.KHR_ANDROID_SURFACE_NAME)
         }
         .Windows => want(mut wanted, bgpu_vk.KHR_WIN32_SURFACE_NAME),
         .MacOs => {
@@ -56,6 +56,13 @@ fn wanted_extensions(entry: bgpu_vk.Entry, flags: u32) -> Vec<str> needs { bgpu_
     if flags & (bgpu_types.InstanceFlags.DEBUG | bgpu_types.InstanceFlags.DEBUG_PRINTF) != 0 { want(mut wanted, bgpu_vk.EXT_DEBUG_UTILS_NAME) }
     want(mut wanted, bgpu_vk.EXT_SWAPCHAIN_COLORSPACE_NAME)
     want(mut wanted, bgpu_vk.KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME)
+    wanted
+}
+
+/// The names of the extensions we want, of those the library or a layer has.
+fn wanted_extensions(entry: bgpu_vk.Entry, flags: u32) -> Vec<str> needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let found = extension_names(entry, bgpu_vk.CStrPtr {})?
+    let wanted = platform_wanted_extensions(std.os.target(), flags)
     let out: Vec<str> = []
     for name in wanted {
         if found.contains(name) { out.push(name.clone()) } else { std.Log.debug("Unable to find extension: $name") }

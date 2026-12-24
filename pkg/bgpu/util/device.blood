@@ -82,7 +82,23 @@ priv const SPIRV_MAGIC: u32 = 0x07230203
 
 /// A name to keep the pipeline cache of this adapter by, or `.None` if its API has none.
 pub fn pipeline_cache_key(info: bgpu_types.AdapterInfo) -> Option<str> {
-    if info.backend is .Vulkan { .Some("wgpu_pipeline_cache_vulkan_${info.vendor}_${info.device}") } else { .None }
+    match info.backend {
+        .Vulkan => .Some("wgpu_pipeline_cache_vulkan_${info.vendor}_${info.device}"),
+        // GL program binaries, keyed by the renderer (the driver version is validated later).
+        .Gl => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("wgpu_pipeline_cache_gl_")
+            let count = 0u64
+            for c in info.name.chars() {
+                if count >= 64 { break }
+                let is_alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                out.push_byte(if is_alnum { c.to_u8() } else { '_' })
+                count += 1
+            }
+            .Some(out.to_str() ?? "wgpu_pipeline_cache_gl_")
+        }
+        _ => .None,
+    }
 }
 
 /// The adapter whose name contains what `WGPU_ADAPTER_NAME` says, or if that is not set the best one, for the

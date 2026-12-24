@@ -389,7 +389,7 @@ pub fn Device.create_pipeline_cache(d: Device, desc: PipelineCacheDescriptor) ->
         .Noop => d.noop[0].create_pipeline_cache(desc),
         .Vulkan => d.vulkan[0].create_pipeline_cache(desc)?,
         .Dx12 => PipelineCache {},
-        .Gles => PipelineCache {},
+        .Gles => d.gles[0].create_pipeline_cache(desc),
         .Metal => PipelineCache {},
     }
 }
@@ -400,7 +400,7 @@ pub fn Device.pipeline_cache_validation_key(d: Device) -> Option<[u8; 16]> {
         .Noop => .None,
         .Vulkan => .Some(d.vulkan[0].pipeline_cache_validation_key()),
         .Dx12 => .None,
-        .Gles => .None,
+        .Gles => d.gles[0].pipeline_cache_validation_key(),
         .Metal => .None,
     }
 }
@@ -410,7 +410,7 @@ pub fn Device.destroy_pipeline_cache(d: Device, cache: PipelineCache) needs { Gp
         .Noop => d.noop[0].unmake("k", cache.raw.to_u32()),
         .Vulkan => d.vulkan[0].destroy_pipeline_cache(cache),
         .Dx12 => (),
-        .Gles => (),
+        .Gles => d.gles[0].destroy_pipeline_cache(cache),
         .Metal => (),
     }
 }
@@ -421,7 +421,7 @@ pub fn Device.pipeline_cache_get_data(d: Device, cache: PipelineCache) -> Option
         .Noop => .None,
         .Vulkan => d.vulkan[0].pipeline_cache_get_data(cache),
         .Dx12 => .None,
-        .Gles => .None,
+        .Gles => d.gles[0].pipeline_cache_get_data(cache),
         .Metal => .None,
     }
 }

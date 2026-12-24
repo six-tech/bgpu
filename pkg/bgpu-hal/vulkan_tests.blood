@@ -224,3 +224,31 @@ priv fn churns() -> bool needs { bgpu_hal.Gpu, std.Log } {
 test "descriptor pools grow and shrink, and samplers are shared" {
     provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } { assert churns() } }
 }
+
+test "Vulkan loader SONAME list falls back from libvulkan.so.1 to libvulkan.so on Linux/Android" {
+    assert bgpu_vk.library_names_for(.Linux) == ["libvulkan.so.1", "libvulkan.so"]
+    assert bgpu_vk.library_names_for(.Windows) == ["vulkan-1.dll"]
+    assert bgpu_vk.library_names_for(.MacOs) == ["libvulkan.dylib"]
+    assert bgpu_vk.library_names_for(.Wasm).is_empty()
+}
+
+test "Vulkan wanted_extensions requests VK_KHR_android_surface on Linux/Android" {
+    let linux_exts = platform_wanted_extensions(.Linux, 0)
+    assert linux_exts.contains(bgpu_vk.KHR_SURFACE_NAME)
+    assert linux_exts.contains(bgpu_vk.KHR_XLIB_SURFACE_NAME)
+    assert linux_exts.contains(bgpu_vk.KHR_XCB_SURFACE_NAME)
+    assert linux_exts.contains(bgpu_vk.KHR_WAYLAND_SURFACE_NAME)
+    assert linux_exts.contains(bgpu_vk.KHR_ANDROID_SURFACE_NAME)
+    assert !linux_exts.contains(bgpu_vk.EXT_DEBUG_UTILS_NAME)
+
+    let linux_debug = platform_wanted_extensions(.Linux, bgpu_types.InstanceFlags.DEBUG)
+    assert linux_debug.contains(bgpu_vk.EXT_DEBUG_UTILS_NAME)
+
+    let win_exts = platform_wanted_extensions(.Windows, 0)
+    assert win_exts.contains(bgpu_vk.KHR_WIN32_SURFACE_NAME)
+    assert !win_exts.contains(bgpu_vk.KHR_ANDROID_SURFACE_NAME)
+
+    let mac_exts = platform_wanted_extensions(.MacOs, 0)
+    assert mac_exts.contains(bgpu_vk.EXT_METAL_SURFACE_NAME)
+    assert !mac_exts.contains(bgpu_vk.KHR_ANDROID_SURFACE_NAME)
+}

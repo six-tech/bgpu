@@ -83,11 +83,20 @@ fn Instance.create_surface_from_drm_plane(i: Instance, fd: i32, plane: u32) -> b
 }
 
 /// The numbers the system knows an open device by.
-priv fn device_numbers(fd: i32) -> Option<(u32, u32)> needs { System } {
+priv fn device_numbers(fd: i32) -> Option<(u32, u32)> needs { bgpu_hal.Gpu } {
     if !(std.os.target() is std.os.Os.Linux) { return .None }
+    let fp = bgpu_vk.SystemLibrary.default_symbol(c"statx")
+    let libc: Option<bgpu_vk.SystemLibrary> = .None
+    if fp == 0 {
+        libc = bgpu_vk.SystemLibrary.open("libc.so.6")
+        if libc is .None { libc = bgpu_vk.SystemLibrary.open("libc.so") }
+        if libc is .Some(lib) { fp = lib.symbol(c"statx") }
+    }
+    defer { if libc is .Some(lib) { lib.close() } }
+    if fp == 0 { return .None }
     // `struct statx`, the same on every processor.
     let info: [u32; 64] = [0; 64]
-    if System.statx(fd, c"", 0x1000, 0x7FF, mut info) != 0 { return .None }
+    if System.statx(fp, fd, bgpu_vk.CStrPtr.of(c""), 0x1000, 0x7FF, mut info) != 0 { return .None }
     .Some((info[32], info[33]))
 }
 

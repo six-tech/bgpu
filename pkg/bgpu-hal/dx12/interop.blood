@@ -103,3 +103,106 @@ pub fn create_surface_from_swap_chain_panel(i: bgpu_hal.Instance, panel: bgpu_d3
     add_ref(panel.raw)
     surface_with(i, .SwapChainPanel(panel))?
 }
+
+/// The adapter's locally unique identifier (matching `RequestAdapterOptions.dx12_luid`), or `.None` on non-DX12 adapters.
+pub fn adapter_luid(a: bgpu_hal.Adapter) -> Option<u64> needs { bgpu_hal.Gpu } {
+    let .Dx12(x) = a else { return .None }
+    let desc = try { x.raw.as_adapter1().get_desc1()? } catch { bgpu_d3d12.Error { .. } => return .None }
+    .Some(desc.adapter_luid.bits())
+}
+
+/// The adapter LUID of the device, or `.None` on non-DX12 devices.
+pub fn device_luid(d: bgpu_hal.Device) -> Option<u64> needs { bgpu_hal.Gpu } {
+    if !(d.backend is .Dx12) { return .None }
+    .Some(d.dx12[0].c.raw.get_adapter_luid().bits())
+}
+
+/// Options for [[create_shared_texture]].
+@derive(Copy) pub struct SharedTextureOptions {
+    /// Adds `D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS` for cross-API access coordinated by a shared fence.
+    pub allow_simultaneous_access: bool = true
+}
+
+/// Resource flags for a shared texture.
+priv fn shared_texture_resource_flags(usage: u32, options: SharedTextureOptions) -> bgpu_d3d12.D3D12_RESOURCE_FLAGS {
+    let flags = map_texture_usage_to_resource_flags(usage)
+    if options.allow_simultaneous_access { flags.or(bgpu_d3d12.D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) } else { flags }
+}
+
+/// Creates a committed `D3D12_HEAP_FLAG_SHARED` texture in `D3D12_RESOURCE_STATE_COMMON` and exports its NT `HANDLE`.
+///
+/// The returned texture owns its single COM reference (`memory == 0`), freed by `Device.destroy_texture` or
+/// `bgpu.Device.create_texture_from_hal`. The caller must close the returned NT handle with [[close_shared_handle]].
+pub fn create_shared_texture(d: bgpu_hal.Device, desc: bgpu_hal.TextureDescriptor, options: SharedTextureOptions = SharedTextureOptions {}) -> (bgpu_hal.Texture, bgpu_d3d12.HANDLE) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if !(d.backend is .Dx12) { fail bgpu_hal.DeviceError.Unexpected }
+    let c = d.dx12[0].c
+    let properties = bgpu_d3d12.D3D12_HEAP_PROPERTIES { r#type: bgpu_d3d12.D3D12_HEAP_TYPE_DEFAULT }
+    let raw = bgpu_d3d12.D3D12_RESOURCE_DESC {
+        dimension: map_texture_dimension(desc.dimension),
+        width: desc.size.width.to_u64(),
+        height: desc.size.height,
+        depth_or_array_size: desc.size.depth_or_array_layers.to_u16(),
+        mip_levels: desc.mip_level_count.to_u16(),
+        format: map_texture_format_for_resource(desc.format, desc.usage, desc.view_formats.len() > 0, c.private_caps.casting_fully_typed_format_supported),
+        sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC { count: desc.sample_count },
+        layout: bgpu_d3d12.D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        flags: shared_texture_resource_flags(desc.usage, options),
+    }
+    let res: bgpu_d3d12.ID3D12Resource = try {
+        c.raw.create_committed_resource(properties, bgpu_d3d12.D3D12_HEAP_FLAG_SHARED, raw, bgpu_d3d12.D3D12_RESOURCE_STATE_COMMON, bgpu_d3d12.Ptr {})?
+    } catch { e => fail c.failed("Shared texture creation", e) }
+    errdefer release(res.raw)
+    let handle = try {
+        c.raw.create_shared_handle(res.as_device_child(), bgpu_d3d12.Ptr {}, bgpu_d3d12.GENERIC_ALL.raw, bgpu_d3d12.WStrPtr {})?
+    } catch { e => fail c.failed("CreateSharedHandle (texture)", e) }
+    errdefer c.libraries.close_handle(handle)
+    c.set_name(res.raw, desc.label)?
+    (bgpu_hal.Texture { raw: res.raw, format: desc.format, copy_size: desc.copy_extent() }, handle)
+}
+
+/// Opens a shared texture from an NT `HANDLE` on this device (`ID3D12Device::OpenSharedHandle`).
+///
+/// The returned texture owns its single COM reference (`memory == 0`), freed by `Device.destroy_texture` or
+/// `bgpu.Device.create_texture_from_hal`.
+pub fn open_shared_texture(d: bgpu_hal.Device, handle: bgpu_d3d12.HANDLE, format: bgpu_types.TextureFormat, dimension: bgpu_types.TextureDimension, size: bgpu_types.Extent3d) -> bgpu_hal.Texture needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if !(d.backend is .Dx12) { fail bgpu_hal.DeviceError.Unexpected }
+    let c = d.dx12[0].c
+    let res: bgpu_d3d12.ID3D12Resource = try {
+        c.raw.open_shared_handle(handle)?
+    } catch { e => fail c.failed("OpenSharedHandle (texture)", e) }
+    bgpu_hal.Texture { raw: res.raw, format, copy_size: bgpu_hal.CopyExtent.of_texture(size, dimension) }
+}
+
+/// Exports an NT `HANDLE` for a DX12 fence (`Device.create_fence` creates fences with `D3D12_FENCE_FLAG_SHARED`).
+///
+/// The caller must close the returned NT handle with [[close_shared_handle]].
+pub fn create_shared_fence_handle(d: bgpu_hal.Device, fence: bgpu_hal.Fence) -> bgpu_d3d12.HANDLE needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if !(d.backend is .Dx12) || fence.raw == 0 { fail bgpu_hal.DeviceError.Unexpected }
+    let c = d.dx12[0].c
+    try {
+        c.raw.create_shared_handle(raw_fence(fence).as_device_child(), bgpu_d3d12.Ptr {}, bgpu_d3d12.GENERIC_ALL.raw, bgpu_d3d12.WStrPtr {})?
+    } catch { e => fail c.failed("CreateSharedHandle (fence)", e) }
+}
+
+/// Opens a shared fence from an NT `HANDLE` on this device (`ID3D12Device::OpenSharedHandle`).
+///
+/// The returned fence owns its single COM reference, freed by `Device.destroy_fence`.
+pub fn open_shared_fence(d: bgpu_hal.Device, handle: bgpu_d3d12.HANDLE) -> bgpu_hal.Fence needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+    if !(d.backend is .Dx12) { fail bgpu_hal.DeviceError.Unexpected }
+    let c = d.dx12[0].c
+    let raw: bgpu_d3d12.ID3D12Fence = try {
+        c.raw.open_shared_handle(handle)?
+    } catch { e => fail c.failed("OpenSharedHandle (fence)", e) }
+    bgpu_hal.Fence { raw: raw.raw }
+}
+
+/// Signals a DX12 fence from the CPU (`ID3D12Fence::Signal`).
+pub fn signal_fence(fence: bgpu_hal.Fence, value: u64) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    if fence.raw == 0 { fail bgpu_hal.DeviceError.Unexpected }
+    try { raw_fence(fence).signal(value)? } catch { e => fail device_error(e.result) }
+}
+
+/// Closes an NT `HANDLE` obtained from [[create_shared_texture]] or [[create_shared_fence_handle]].
+pub fn close_shared_handle(d: bgpu_hal.Device, handle: bgpu_d3d12.HANDLE) needs { bgpu_hal.Gpu } {
+    if d.backend is .Dx12 { d.dx12[0].c.libraries.close_handle(handle) }
+}

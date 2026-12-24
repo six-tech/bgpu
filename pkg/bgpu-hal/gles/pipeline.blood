@@ -49,7 +49,7 @@ fn Device.create_render_pipeline(d: Device, desc: bgpu_hal.RenderPipelineDescrip
     let c = d.base()
     c.context.lock()
     defer c.context.unlock()
-    let (place, program) = d.program(stages, desc.layout, desc.label, desc.multiview_mask)?
+    let (place, program) = d.program(stages, desc.layout, desc.label, desc.multiview_mask, desc.cache)?
 
     let w: Vec<u32> = []
     for i in 0..PROGRAM_WORDS { w.push(program[i]) }
@@ -121,7 +121,7 @@ fn Device.create_compute_pipeline(d: Device, desc: bgpu_hal.ComputePipelineDescr
     let c = d.base()
     c.context.lock()
     defer c.context.unlock()
-    let (place, program) = d.program(stages, desc.layout, desc.label, .None)?
+    let (place, program) = d.program(stages, desc.layout, desc.label, .None, desc.cache)?
     let w: Vec<u32> = []
     for i in 0..PROGRAM_WORDS { w.push(program[i]) }
     w.push(place)

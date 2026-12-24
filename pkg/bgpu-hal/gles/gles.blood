@@ -73,6 +73,9 @@ struct Common {
     /// The conversion to sRGB can be turned on and off.
     has_srgb_control: bool
     max_color_attachments: u32
+    /// The adapter key of program binaries (`GL_RENDERER` and `GL_VERSION`), when the context
+    /// supports them (`GL_NUM_PROGRAM_BINARY_FORMATS > 0`); `Features.PIPELINE_CACHE` then.
+    program_binaries: Option<[u8; 16]> = .None
 }
 
 // `let g = c.gl` would copy the table of functions, which has more than 700. These lend it, and what surrounds it.
@@ -114,18 +117,20 @@ pub shareable extern service System {
     @target(os: "linux", os: "macos") fn mutex_lock(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_lock"
     @target(os: "linux", os: "macos") fn mutex_unlock(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_unlock"
     @target(os: "linux", os: "macos") fn mutex_destroy(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_destroy"
-    @target(os: "linux") fn sem_open(name: bgpu_gl.CStrPtr, flags: i32, mode: u32, value: u32) -> bgpu_vk.Ptr = "sem_open"
-    @target(os: "linux") fn sem_post(semaphore: bgpu_vk.Ptr) -> i32 = "sem_post"
-    @target(os: "linux") fn sem_trywait(semaphore: bgpu_vk.Ptr) -> i32 = "sem_trywait"
-    @target(os: "linux") fn sem_getvalue(semaphore: bgpu_vk.Ptr, @ptr mut value: [i32]) -> i32 = "sem_getvalue"
-    @target(os: "linux") fn sem_close(semaphore: bgpu_vk.Ptr) -> i32 = "sem_close"
-    @target(os: "linux") fn sem_unlink(name: bgpu_gl.CStrPtr) -> i32 = "sem_unlink"
     @target(os: "linux") fn getpid() -> i32 = "getpid"
+    // Resolved via `dlsym` at runtime because Android Bionic omits POSIX named semaphores.
+    @indirect fn sem_open(fp: u64, name: bgpu_gl.CStrPtr, flags: i32, mode: u32, value: u32) -> bgpu_vk.Ptr
+    @indirect fn sem_post(fp: u64, semaphore: bgpu_vk.Ptr) -> i32
+    @indirect fn sem_trywait(fp: u64, semaphore: bgpu_vk.Ptr) -> i32
+    @indirect fn sem_getvalue(fp: u64, semaphore: bgpu_vk.Ptr, @ptr mut value: [i32]) -> i32
+    @indirect fn sem_close(fp: u64, semaphore: bgpu_vk.Ptr) -> i32
+    @indirect fn sem_unlink(fp: u64, name: bgpu_gl.CStrPtr) -> i32
     // Functions of OpenGL with a parameter as only this back end has it.
     @indirect fn set_uniform(fp: u64, location: i32, count: i32, @ptr value: [u32])
     @indirect fn query_to(fp: u64, query: u32, parameter: u32, to: bgpu_gl.Ptr)
     // Functions of extensions of EGL, and of libwayland-egl, by address.
     @indirect fn egl_debug_control(fp: u64, callback: bgpu_gl.Pfn, @ptr attributes: [u64]) -> i32
+    @indirect fn egl_get_platform_display_ext(fp: u64, platform: u32, native_display: bgpu_gl.Ptr, @ptr attrib_list: [i32]) -> bgpu_gl.EglDisplay
     @indirect fn egl_swap_with_damage(fp: u64, display: bgpu_gl.EglDisplay, surface: bgpu_gl.EglSurface, @ptr rects: [i32], count: i32) -> u32
     @indirect fn egl_create_image(fp: u64, display: bgpu_gl.EglDisplay, context: bgpu_gl.EglContext, target: u32, buffer: bgpu_gl.Ptr, @ptr attributes: [i32]) -> bgpu_gl.EglImage
     @indirect fn egl_destroy_image(fp: u64, display: bgpu_gl.EglDisplay, image: bgpu_gl.EglImage) -> u32

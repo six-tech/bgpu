@@ -31,14 +31,37 @@ priv fn backend_number(b: bgpu_types.Backend) -> u8 {
     match b { .Noop => 0, .Vulkan => 1, .Metal => 2, .Dx12 => 3, .Gl => 4, .BrowserWebGpu => 5 }
 }
 
-/// Of the back ends only Vulkan has caches that can be stored.
+@overflow(wrap) priv fn gl_adapter_hash(name: str, driver_info: str) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    let a: [u8] = name
+    for i in 0..a.len() { hash = (hash ^ a[i].to_u64()) * prime }
+    hash = (hash ^ 0u64) * prime
+    let b: [u8] = driver_info
+    for i in 0..b.len() { hash = (hash ^ b[i].to_u64()) * prime }
+    hash
+}
+
+/// Identifies the adapter for backends whose pipeline caches can be stored on disk.
 priv fn cache_adapter_key(info: bgpu_types.AdapterInfo) -> Option<Vec<u8>> {
-    if !(info.backend is .Vulkan) { return .None }
-    let out: Vec<u8> = [255, 255, 255]
-    push_big_endian(mut out, info.vendor.to_u64(), 4)
-    push_big_endian(mut out, info.device.to_u64(), 4)
-    for _ in 0..4 { out.push(255) }
-    .Some(out)
+    match info.backend {
+        .Vulkan => {
+            let out: Vec<u8> = [255, 255, 255]
+            push_big_endian(mut out, info.vendor.to_u64(), 4)
+            push_big_endian(mut out, info.device.to_u64(), 4)
+            for _ in 0..4 { out.push(255) }
+            .Some(out)
+        }
+        .Gl => {
+            // GL reports no device id: the renderer and version strings identify the driver
+            // (`GL_RENDERER`, `GL_VERSION`); the backend validates its data against them again.
+            let out: Vec<u8> = [254, 254, 254]
+            push_big_endian(mut out, info.vendor.to_u64(), 4)
+            push_big_endian(mut out, gl_adapter_hash(info.name, info.driver_info), 8)
+            .Some(out)
+        }
+        _ => .None,
+    }
 }
 
 /// The header for `data` with it after, or `None` if the back end has no key for its adapters.
