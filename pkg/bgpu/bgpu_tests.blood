@@ -230,3 +230,14 @@ test "the belt gets its memory back on its own" {
         d.write_buffer_with(to, 0, 8, |mut b: [u8]| { b[0] = 1 })
     } }
 }
+
+test "pipeline_cache_key formats Vulkan and sanitized GL renderer names" {
+    let vk = bgpu_types.AdapterInfo { vendor: 4318, device: 9999, ..bgpu_types.AdapterInfo.new(.DiscreteGpu, .Vulkan) }
+    assert pipeline_cache_key(vk) == .Some("wgpu_pipeline_cache_vulkan_4318_9999")
+    let gl = bgpu_types.AdapterInfo { name: "Mali-G52 (r26/p0)", ..bgpu_types.AdapterInfo.new(.IntegratedGpu, .Gl) }
+    assert pipeline_cache_key(gl) == .Some("wgpu_pipeline_cache_gl_Mali_G52__r26_p0_")
+    let long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789__EXTRA_TRUNCATED"
+    let gl_long = bgpu_types.AdapterInfo { name: long_name, ..bgpu_types.AdapterInfo.new(.Other, .Gl) }
+    assert pipeline_cache_key(gl_long) == .Some("wgpu_pipeline_cache_gl_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789__")
+    assert pipeline_cache_key(bgpu_types.AdapterInfo.new(.Other, .Noop)) == .None
+}

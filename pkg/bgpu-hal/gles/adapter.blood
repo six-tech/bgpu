@@ -87,13 +87,25 @@ fn expose(context: AdapterContext, gl: bgpu_gl.Context, options: bgpu_types.GlBa
         std.Log.debug("Clears of sRGB textures will draw a triangle")
         workarounds |= Workarounds.SRGB_SHADER_CLEAR
     }
+    let program_binaries: Option<[u8; 16]> = if !(std.os.target() is std.os.Os.Wasm)
+        && (version.has((3, 0), (4, 1)) || gl.has("GL_ARB_get_program_binary"))
+        && g.get_program_binary_fp != 0
+        && g.program_binary_fp != 0
+        && g.program_parameteri_fp != 0
+        && g.integer(bgpu_gl.NUM_PROGRAM_BINARY_FORMATS) > 0
+    {
+        .Some(adapter_key(renderer, version_text))
+    } else {
+        .None
+    }
+    features.set(bgpu_types.Features.PIPELINE_CACHE, program_binaries.is_some())
     let limits = a.limits(caps)
     let downlevel = bgpu_types.DownlevelCapabilities { flags: a.downlevel_flags(glsl) }
     if has_texture_compression(features) { downlevel.flags |= bgpu_types.DownlevelFlags.TEXTURE_COMPRESSION }
     features.set(bgpu_types.Features.CORE_FEATURES_AND_LIMITS, bgpu_hal.supports_core_features_and_limits(limits, downlevel))
     let common = Common {
         context, gl: g.to_owned(), caps, workarounds, features, options, version, glsl, max_msaa_samples: g.integer(bgpu_gl.MAX_SAMPLES),
-        max_color_attachments: limits.max_color_attachments, has_srgb_control: has_srgb_control(gl),
+        max_color_attachments: limits.max_color_attachments, has_srgb_control: has_srgb_control(gl), program_binaries,
     }
     .Some(bgpu_hal.ExposedAdapter {
         adapter: .Gles(Adapter { common: move common, limits: limits.clone() }),

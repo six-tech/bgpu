@@ -262,6 +262,58 @@ priv fn layer_of(view_: u64) -> u64 needs { bgpu_hal.Gpu } {
     System.objc_send(objc.symbol(c"objc_msgSend"), view_, name)
 }
 
+/// The `EGL_RENDER_BUFFER` a window surface asks for. We don't want any of the buffering done by
+/// the driver, because we manage a swapchain on our side, but some drivers fail on surface
+/// creation seeing `EGL_SINGLE_BUFFER`.
+fn render_buffer(kind: WindowKind, is_android: bool = false) -> i32 {
+    if is_android || !(std.os.target() is std.os.Os.Linux) || kind == WindowKind.AngleX11 {
+        bgpu_gl.EGL_BACK_BUFFER
+    } else {
+        bgpu_gl.EGL_SINGLE_BUFFER
+    }
+}
+
+/// The render buffer to retry with once after creating a window surface with `requested` failed:
+/// `EGL_BACK_BUFFER` when `EGL_SINGLE_BUFFER` was refused as a bad attribute or match (Mali on
+/// Wayland).
+fn render_buffer_retry(requested: i32, error: i32) -> Option<i32> {
+    if requested == bgpu_gl.EGL_SINGLE_BUFFER && (error == bgpu_gl.EGL_BAD_ATTRIBUTE || error == bgpu_gl.EGL_BAD_MATCH) {
+        .Some(bgpu_gl.EGL_BACK_BUFFER)
+    } else {
+        .None
+    }
+}
+
+priv fn Surface.window_attributes(s: Surface, is_srgb: bool, buffer: i32) -> Vec<i32> {
+    let attributes: Vec<i32> = [bgpu_gl.EGL_RENDER_BUFFER, buffer]
+    if is_srgb {
+        match s.platform.srgb_kind {
+            .None => (),
+            .Core => {
+                attributes.push(bgpu_gl.EGL_GL_COLORSPACE)
+                attributes.push(bgpu_gl.EGL_GL_COLORSPACE_SRGB)
+            }
+            .Khr => {
+                attributes.push(EGL_GL_COLORSPACE_KHR)
+                attributes.push(EGL_GL_COLORSPACE_SRGB_KHR)
+            }
+        }
+    }
+    attributes.push(bgpu_gl.EGL_NONE)
+    attributes
+}
+
+priv fn Surface.make_egl_window(s: Surface, native: bgpu_gl.Ptr, attributes: Vec<i32>) -> bgpu_gl.EglSurface needs { bgpu_hal.Gpu } {
+    let e = s.context.egl
+    let p = s.platform
+    if p.is_1_5 && p.kind != WindowKind.Unknown {
+        let wide: Vec<u64> = [a.to_u64() for a in attributes]
+        e.calls.create_platform_window_surface(e.display, p.config, native, wide)
+    } else {
+        e.calls.create_window_surface(e.display, p.config, native, attributes)
+    }
+}
+
 /// Makes the surface of EGL for the window.
 priv fn Surface.create_window(s: Surface, config: bgpu_hal.SurfaceConfiguration) -> Swapchain needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.SurfaceError } {
     let e = s.context.egl
@@ -295,34 +347,24 @@ priv fn Surface.create_window(s: Surface, config: bgpu_hal.SurfaceConfiguration)
     if native.is_null() || ((s.window is .Xlib { .. } | .Xcb { .. }) && p.kind == WindowKind.Wayland) { fail failed("incompatible window kind") }
     if by_address { native = bgpu_gl.At.words_mut(mut number) }
 
-    // The back end keeps the picture itself, so the window needs only one buffer, where it can have just one.
-    let needs_back = !(std.os.target() is std.os.Os.Linux) || p.kind == WindowKind.AngleX11
-    let attributes: Vec<i32> = [bgpu_gl.EGL_RENDER_BUFFER, if needs_back { bgpu_gl.EGL_BACK_BUFFER } else { bgpu_gl.EGL_SINGLE_BUFFER }]
-    if config.format.has_srgb_suffix() {
-        match p.srgb_kind {
-            .None => (),
-            .Core => {
-                attributes.push(bgpu_gl.EGL_GL_COLORSPACE)
-                attributes.push(bgpu_gl.EGL_GL_COLORSPACE_SRGB)
-            }
-            .Khr => {
-                attributes.push(EGL_GL_COLORSPACE_KHR)
-                attributes.push(EGL_GL_COLORSPACE_SRGB_KHR)
-            }
+    let is_srgb = config.format.has_srgb_suffix()
+    let requested = render_buffer(p.kind)
+    x.raw = s.make_egl_window(native, s.window_attributes(is_srgb, requested))
+    let err = 0i32
+    if x.raw.raw == 0 {
+        // Capture `eglGetError()` once before it resets to `EGL_SUCCESS`.
+        err = e.calls.get_error()
+        if render_buffer_retry(requested, err) is .Some(fallback) {
+            std.Log.info("EGL refused EGL_SINGLE_BUFFER (${egl_error_name(err)}); retrying with EGL_BACK_BUFFER")
+            x.raw = s.make_egl_window(native, s.window_attributes(is_srgb, fallback))
+            if x.raw.raw == 0 { err = e.calls.get_error() }
         }
-    }
-    attributes.push(bgpu_gl.EGL_NONE)
-    x.raw = if p.is_1_5 && p.kind != WindowKind.Unknown {
-        let wide: Vec<u64> = [a.to_u64() for a in attributes]
-        e.calls.create_platform_window_surface(e.display, p.config, native, wide)
-    } else {
-        e.calls.create_window_surface(e.display, p.config, native, attributes)
     }
     let _ = number[0].black_box()
     if x.raw.raw == 0 {
-        let why = s.lost("Error in create_window_surface")
+        std.Log.error("Error in create_window_surface: ${egl_error_name(err)}")
         s.destroy_window(x)
-        fail why
+        fail bgpu_hal.SurfaceError.Lost
     }
     x
 }

@@ -1,0 +1,202 @@
+/// Program binaries behind the GL pipeline cache.
+///
+/// A pipeline cache maps each linked program's key (a hash of its GLSL sources and the adapter's
+/// `GL_RENDERER` and `GL_VERSION`) to the program binary `glGetProgramBinary` returned, with its
+/// format. A later run loads it with `glProgramBinary` instead of compiling, and compiles when
+/// the driver rejects it.
+///
+/// Binary layout (all integers little-endian):
+/// `magic "WGPUGLPB" | version u32 | adapter key [u8; 16] | count u32`
+/// `count * ( program key [u8; 16] | format u32 | length u32 | binary [u8; length] | checksum u64 )`
+///
+/// Data with another magic, version, or adapter key yields an empty cache; an entry whose checksum
+/// does not match its key, format, and binary is dropped; a truncated entry ends the list.
+namespace bgpu_hal.gles
+
+priv const CACHE_MAGIC: [u8; 8] = b"WGPUGLPB"
+priv const CACHE_VERSION: u32 = 1
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+priv const FNV_OFFSET_0: u64 = 0xcbf2_9ce4_8422_2325
+priv const FNV_OFFSET_1: u64 = 0x6c62_272e_07bb_0142
+
+/// A stable 128-bit hash (two 64-bit FNV-1a lanes with different offsets), since keys persist across runs.
+@derive(Copy) struct StableHasher { lanes: [u64; 2] }
+
+fn StableHasher.new() -> StableHasher { StableHasher { lanes: [FNV_OFFSET_0, FNV_OFFSET_1] } }
+
+@overflow(wrap) fn StableHasher.write(mut h: StableHasher, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        h.lanes[0] = (h.lanes[0] ^ b) * FNV_PRIME
+        h.lanes[1] = (h.lanes[1] ^ b) * FNV_PRIME
+    }
+}
+
+priv fn u64_to_le_bytes(v: u64) -> [u8; 8] {
+    [
+        (v & 0xFF).to_u8(), ((v >> 8) & 0xFF).to_u8(), ((v >> 16) & 0xFF).to_u8(), ((v >> 24) & 0xFF).to_u8(),
+        ((v >> 32) & 0xFF).to_u8(), ((v >> 40) & 0xFF).to_u8(), ((v >> 48) & 0xFF).to_u8(), ((v >> 56) & 0xFF).to_u8(),
+    ]
+}
+
+priv fn u32_to_le_bytes(v: u32) -> [u8; 4] {
+    [(v & 0xFF).to_u8(), ((v >> 8) & 0xFF).to_u8(), ((v >> 16) & 0xFF).to_u8(), ((v >> 24) & 0xFF).to_u8()]
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(data: [u8], at: u64) -> u64 {
+    read_u32_le(data, at).to_u64() | (read_u32_le(data, at + 4).to_u64() << 32)
+}
+
+priv fn read_key16(data: [u8], at: u64) -> [u8; 16] {
+    [
+        data[at], data[at + 1], data[at + 2], data[at + 3], data[at + 4], data[at + 5], data[at + 6], data[at + 7],
+        data[at + 8], data[at + 9], data[at + 10], data[at + 11], data[at + 12], data[at + 13], data[at + 14], data[at + 15],
+    ]
+}
+
+/// Writes `bytes` with its length first, so `["ab", "c"]` and `["a", "bc"]` differ.
+fn StableHasher.write_part(mut h: StableHasher, bytes: [u8]) {
+    let len = u64_to_le_bytes(bytes.len())
+    h.write(len)
+    h.write(bytes)
+}
+
+fn StableHasher.finish(h: StableHasher) -> [u8; 16] {
+    let a = u64_to_le_bytes(h.lanes[0])
+    let b = u64_to_le_bytes(h.lanes[1])
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+fn StableHasher.finish_u64(h: StableHasher) -> u64 { h.lanes[0] ^ h.lanes[1].rotate_left(32) }
+
+/// The adapter part of every key: `GL_RENDERER` and `GL_VERSION`.
+fn adapter_key(renderer: str, version: str) -> [u8; 16] {
+    let h = StableHasher.new()
+    h.write_part(b"adapter")
+    h.write_part(renderer)
+    h.write_part(version)
+    h.finish()
+}
+
+/// A program's key: its stages' GLSL sources, in order, on the adapter.
+fn program_key(adapter: [u8; 16], sources: [str]) -> [u8; 16] {
+    let h = StableHasher.new()
+    h.write_part(b"program")
+    h.write_part(adapter)
+    for i in 0..sources.len() { h.write_part(sources[i]) }
+    h.finish()
+}
+
+/// A 16-byte program binary key stored as two little-endian `u64` words so it is `Copy + Eq + Hash`.
+@derive(Copy, Eq, Hash) struct BinaryKey { lo: u64, hi: u64 }
+
+fn BinaryKey.of(bytes: [u8; 16]) -> BinaryKey {
+    BinaryKey { lo: read_u64_le(bytes, 0), hi: read_u64_le(bytes, 8) }
+}
+
+fn BinaryKey.to_bytes(k: BinaryKey) -> [u8; 16] {
+    let a = u64_to_le_bytes(k.lo)
+    let b = u64_to_le_bytes(k.hi)
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+}
+
+/// A stored program binary.
+@derive(Eq) struct Binary { format: u32, data: Vec<u8> }
+
+/// Checksum of one cache entry (`key`, `format`, `data`).
+fn binary_checksum(key: [u8; 16], binary: Binary) -> u64 {
+    let h = StableHasher.new()
+    h.write_part(key)
+    let fmt = u32_to_le_bytes(binary.format)
+    h.write(fmt)
+    h.write_part(binary.data)
+    h.finish_u64()
+}
+
+priv fn compare_keys(a: BinaryKey, b: BinaryKey) -> Ordering {
+    let ab = a.to_bytes()
+    let bb = b.to_bytes()
+    for i in 0..16u64 {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Encodes `entries` deterministically (keys sorted lexicographically) for `adapter`.
+fn encode_pipeline_cache(adapter: [u8; 16], entries: Map<BinaryKey, Binary>) -> Vec<u8> {
+    let keys: Vec<BinaryKey> = Vec.with_capacity(entries.len())
+    let total = 32u64
+    entries.for_each(|k: BinaryKey, b: Binary| {
+        keys.push(k)
+        total += 16 + 8 + b.data.len() + 8
+    })
+    keys.sort_by(|a: BinaryKey, b: BinaryKey| -> Ordering { compare_keys(a, b) })
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(CACHE_MAGIC)
+    out.push_u32_le(CACHE_VERSION)
+    out.push_bytes(adapter)
+    out.push_u32_le(keys.len().to_u32())
+    for key in keys {
+        let .Some(binary) = entries.get_view(key) else { continue }
+        let raw_key = key.to_bytes()
+        out.push_bytes(raw_key)
+        out.push_u32_le(binary.format)
+        out.push_u32_le(binary.data.len().to_u32())
+        out.push_bytes(binary.data)
+        out.push_u64_le(binary_checksum(raw_key, binary))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `data` for `adapter`, dropping corrupt entries and stopping cleanly on truncation.
+fn decode_pipeline_cache(adapter: [u8; 16], data: [u8]) -> Map<BinaryKey, Binary> {
+    let entries: Map<BinaryKey, Binary> = Map.new()
+    if data.len() < 32 { return entries }
+    if !data[0..8].eq(CACHE_MAGIC) || read_u32_le(data, 8) != CACHE_VERSION || !data[12..28].eq(adapter) { return entries }
+    let count = read_u32_le(data, 28).to_u64()
+    let at = 32u64
+    for _ in 0..count {
+        if data.len() - at < 24 { break }
+        let key = read_key16(data, at)
+        let format = read_u32_le(data, at + 16)
+        let length = read_u32_le(data, at + 20).to_u64()
+        at += 24
+        if data.len() - at < length || data.len() - at - length < 8 { break }
+        let bytes = data[at..at + length].to_vec()
+        let sum = read_u64_le(data, at + length)
+        at += length + 8
+        let binary = Binary { format, data: move bytes }
+        if binary_checksum(key, binary) == sum { let _ = entries.insert(BinaryKey.of(key), move binary) }
+    }
+    entries
+}
+
+/// Retrieves the linked program's binary from OpenGL, or `.None` if unavailable.
+fn get_program_binary(g: bgpu_gl.Gl, program: u32) -> Option<Binary> needs { bgpu_hal.Gpu } {
+    let len: [i32; 1] = [0]
+    g.get_programiv(program, bgpu_gl.PROGRAM_BINARY_LENGTH, mut len)
+    if len[0] <= 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(len[0].to_u64(), 0u8)
+    let written: [i32; 1] = [0]
+    let format: [u32; 1] = [0]
+    g.get_program_binary(program, len[0], mut written, mut format, bgpu_gl.At.bytes_mut(mut buf))
+    bgpu_gl.keep(buf)
+    if written[0] <= 0 || written[0] > len[0] { return .None }
+    buf.truncate(written[0].to_u64())
+    .Some(Binary { format: format[0], data: move buf })
+}
+
+/// Loads a previously stored program binary into `program`, returning whether the driver linked it.
+fn load_program_binary(g: bgpu_gl.Gl, program: u32, binary: Binary) -> bool needs { bgpu_hal.Gpu } {
+    if binary.data.is_empty() || binary.data.len() > 0x7FFF_FFFF { return false }
+    g.program_binary(program, binary.format, bgpu_gl.At.bytes(binary.data), binary.data.len().to_i32())
+    bgpu_gl.keep(binary.data)
+    let status: [i32; 1] = [0]
+    g.get_programiv(program, bgpu_gl.LINK_STATUS, mut status)
+    status[0] != 0
+}

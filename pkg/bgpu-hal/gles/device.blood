@@ -13,6 +13,7 @@ struct Device {
     shaders: std.sync.Shared<std.sync.Mutex<bgpu_hal.dx12.SharedTable<ShaderModule>>>
     next_shader_id: std.sync.Shared<std.sync.Mutex<u32>>
     programs: std.sync.Shared<std.sync.Mutex<ProgramCache>>
+    pipeline_caches: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Map<BinaryKey, Binary>>>>
     fences: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>>
     recorded: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>>
     counts: std.sync.Shared<std.sync.Mutex<bgpu_hal.MemoryCount>>
@@ -65,13 +66,14 @@ fn Adapter.open(a: Adapter, features: bgpu_types.Features) -> bgpu_hal.OpenDevic
         shaders: std.sync.Shared.new_mutex(bgpu_hal.dx12.SharedTable.new<ShaderModule>()),
         next_shader_id: std.sync.Shared.new_mutex(0u32),
         programs: std.sync.Shared.new_mutex(ProgramCache.new()),
+        pipeline_caches: std.sync.Shared.new_mutex(bgpu_hal.Slab.new<Map<BinaryKey, Binary>>()),
         fences: move fences, recorded: move recorded, counts: std.sync.Shared.new_mutex(bgpu_hal.MemoryCount {}),
     }
     bgpu_hal.OpenDevice.new(bgpu_hal.Device.from_gles(move device), bgpu_hal.Queue.from_gles(move queue))
 }
 
 fn Device.close(move d: Device) needs { bgpu_hal.Gpu } {
-    let Device { common: c, main_vao, maps, group_layouts, pipeline_layouts, shaders, next_shader_id, programs, fences, recorded, counts, .. } = move d
+    let Device { common: c, main_vao, maps, group_layouts, pipeline_layouts, shaders, next_shader_id, programs, pipeline_caches, fences, recorded, counts, .. } = move d
     // With the last handle, what is OpenGL's goes too.
     std.sync.Shared.release_mutex_with(move programs, |move p: ProgramCache| {
         c.context.lock()
@@ -85,6 +87,7 @@ fn Device.close(move d: Device) needs { bgpu_hal.Gpu } {
     std.sync.Shared.release_mutex_with(move group_layouts, |move t: bgpu_hal.dx12.SharedTable<Vec<bgpu_types.BindGroupLayoutEntry>>| { bgpu_hal.dx12.SharedTable.close(move t) })
     std.sync.Shared.release_mutex_with(move pipeline_layouts, |move t: bgpu_hal.dx12.SharedTable<LayoutOptions>| { bgpu_hal.dx12.SharedTable.close(move t) })
     std.sync.Shared.release_mutex_with(move shaders, |move t: bgpu_hal.dx12.SharedTable<ShaderModule>| { bgpu_hal.dx12.SharedTable.close(move t) })
+    std.sync.Shared.release_mutex(move pipeline_caches)
     std.sync.Shared.release_mutex(move fences)
     std.sync.Shared.release_mutex(move recorded)
 }
@@ -92,8 +95,8 @@ fn Device.close(move d: Device) needs { bgpu_hal.Gpu } {
 fn Device.share(d: Device) -> Device {
     Device {
         common: d.base().to_owned(), main_vao: d.main_vao, maps: d.maps.share(), group_layouts: d.group_layouts.share(), pipeline_layouts: d.pipeline_layouts.share(),
-        shaders: d.shaders.share(), next_shader_id: d.next_shader_id.share(), programs: d.programs.share(), fences: d.fences.share(), recorded: d.recorded.share(),
-        counts: d.counts.share(),
+        shaders: d.shaders.share(), next_shader_id: d.next_shader_id.share(), programs: d.programs.share(), pipeline_caches: d.pipeline_caches.share(),
+        fences: d.fences.share(), recorded: d.recorded.share(), counts: d.counts.share(),
     }
 }
 
@@ -480,4 +483,79 @@ fn Device.destroy_query_set(d: Device, s: bgpu_hal.QuerySet) needs { bgpu_hal.Gp
     c.context.lock()
     defer c.context.unlock()
     c.gl.delete_queries((words.len() - 1).to_i32(), names[1..])
+}
+
+// ---------------------------------------------------------------- pipeline caches
+
+fn Device.create_pipeline_cache(d: Device, desc: bgpu_hal.PipelineCacheDescriptor) -> bgpu_hal.PipelineCache {
+    let entries: Map<BinaryKey, Binary> = match (d.common.program_binaries, desc.data) {
+        (.Some(adapter), .Some(data)) => decode_pipeline_cache(adapter, data),
+        _ => Map.new(),
+    }
+    let id = std.sync.Shared.with_mutex(d.pipeline_caches, |mut t: bgpu_hal.Slab<Map<BinaryKey, Binary>>| -> u32 { t.insert(move entries) })
+    bgpu_hal.PipelineCache { raw: id.to_u64() }
+}
+
+fn Device.pipeline_cache_validation_key(d: Device) -> Option<[u8; 16]> { d.common.program_binaries }
+
+fn Device.destroy_pipeline_cache(d: Device, cache: bgpu_hal.PipelineCache) {
+    if cache.raw == 0 { return }
+    let _ = std.sync.Shared.with_mutex(d.pipeline_caches, |mut t: bgpu_hal.Slab<Map<BinaryKey, Binary>>| -> Option<Map<BinaryKey, Binary>> {
+        t.remove(cache.raw.to_u32())
+    })
+}
+
+fn Device.pipeline_cache_get_data(d: Device, cache: bgpu_hal.PipelineCache) -> Option<Vec<u8>> {
+    let .Some(adapter) = d.common.program_binaries else { return .None }
+    if cache.raw == 0 { return .None }
+    std.sync.Shared.with_mutex(d.pipeline_caches, |mut t: bgpu_hal.Slab<Map<BinaryKey, Binary>>| -> Option<Vec<u8>> {
+        if cache.raw > t.items.len() { return .None }
+        if t.items[cache.raw - 1] is .Some(entries) { .Some(encode_pipeline_cache(adapter, entries)) } else { .None }
+    })
+}
+
+fn Device.cached_binary(d: Device, cache: bgpu_hal.PipelineCache, key: [u8; 16]) -> Option<Binary> {
+    if cache.raw == 0 { return .None }
+    let bk = BinaryKey.of(key)
+    std.sync.Shared.with_mutex(d.pipeline_caches, |mut t: bgpu_hal.Slab<Map<BinaryKey, Binary>>| -> Option<Binary> {
+        if cache.raw > t.items.len() { return .None }
+        if t.items[cache.raw - 1] is .Some(entries) { entries.get_cloned(bk) } else { .None }
+    })
+}
+
+fn Device.has_cached_binary(d: Device, cache: bgpu_hal.PipelineCache, key: [u8; 16]) -> bool {
+    if cache.raw == 0 { return false }
+    let bk = BinaryKey.of(key)
+    std.sync.Shared.with_mutex(d.pipeline_caches, |mut t: bgpu_hal.Slab<Map<BinaryKey, Binary>>| -> bool {
+        if cache.raw > t.items.len() { return false }
+        if t.items[cache.raw - 1] is .Some(entries) { entries.contains(bk) } else { false }
+    })
+}
+
+fn Device.remove_cached_binary(d: Device, cache: bgpu_hal.PipelineCache, key: [u8; 16]) {
+    if cache.raw == 0 { return }
+    let bk = BinaryKey.of(key)
+    std.sync.Shared.with_mutex(d.pipeline_caches, |mut t: bgpu_hal.Slab<Map<BinaryKey, Binary>>| {
+        if cache.raw > t.items.len() { return }
+        let ix = cache.raw - 1
+        let nothing: Option<Map<BinaryKey, Binary>> = .None
+        let old = std.mem.replace(mut t.items[ix], move nothing)
+        let .Some(entries) = old else { return }
+        let _ = entries.remove(bk)
+        t.items[ix] = .Some(move entries)
+    })
+}
+
+fn Device.insert_cached_binary_if_vacant(d: Device, cache: bgpu_hal.PipelineCache, key: [u8; 16], move binary: Binary) {
+    if cache.raw == 0 { return }
+    let bk = BinaryKey.of(key)
+    std.sync.Shared.with_mutex(d.pipeline_caches, |mut t: bgpu_hal.Slab<Map<BinaryKey, Binary>>| {
+        if cache.raw > t.items.len() { return }
+        let ix = cache.raw - 1
+        let nothing: Option<Map<BinaryKey, Binary>> = .None
+        let old = std.mem.replace(mut t.items[ix], move nothing)
+        let .Some(entries) = old else { return }
+        if !entries.contains(bk) { let _ = entries.insert(bk, move binary) }
+        t.items[ix] = .Some(move entries)
+    })
 }

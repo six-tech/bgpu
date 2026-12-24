@@ -73,6 +73,9 @@ struct Common {
     /// The conversion to sRGB can be turned on and off.
     has_srgb_control: bool
     max_color_attachments: u32
+    /// The adapter key of program binaries (`GL_RENDERER` and `GL_VERSION`), when the context
+    /// supports them (`GL_NUM_PROGRAM_BINARY_FORMATS > 0`); `Features.PIPELINE_CACHE` then.
+    program_binaries: Option<[u8; 16]> = .None
 }
 
 // `let g = c.gl` would copy the table of functions, which has more than 700. These lend it, and what surrounds it.
@@ -126,6 +129,7 @@ pub shareable extern service System {
     @indirect fn query_to(fp: u64, query: u32, parameter: u32, to: bgpu_gl.Ptr)
     // Functions of extensions of EGL, and of libwayland-egl, by address.
     @indirect fn egl_debug_control(fp: u64, callback: bgpu_gl.Pfn, @ptr attributes: [u64]) -> i32
+    @indirect fn egl_get_platform_display_ext(fp: u64, platform: u32, native_display: bgpu_gl.Ptr, @ptr attrib_list: [i32]) -> bgpu_gl.EglDisplay
     @indirect fn egl_swap_with_damage(fp: u64, display: bgpu_gl.EglDisplay, surface: bgpu_gl.EglSurface, @ptr rects: [i32], count: i32) -> u32
     @indirect fn egl_create_image(fp: u64, display: bgpu_gl.EglDisplay, context: bgpu_gl.EglContext, target: u32, buffer: bgpu_gl.Ptr, @ptr attributes: [i32]) -> bgpu_gl.EglImage
     @indirect fn egl_destroy_image(fp: u64, display: bgpu_gl.EglDisplay, image: bgpu_gl.EglImage) -> u32

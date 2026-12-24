@@ -33,6 +33,47 @@ fn EglContext.unset_current(e: EglContext) -> bool needs { bgpu_hal.Gpu } {
 
 @derive(Copy, Eq) enum WindowKind { Wayland, X11, AngleX11, Unknown }
 
+/// How to get the EGL display for a Wayland `wl_display`.
+@derive(Copy, Eq) pub enum WaylandDisplayPath {
+    /// EGL 1.5's `eglGetPlatformDisplay`.
+    Platform
+    /// `eglGetPlatformDisplayEXT`, on EGL 1.4 with `EGL_EXT_platform_base` and
+    /// `EGL_EXT_platform_wayland`.
+    PlatformExt
+    /// `eglGetDisplay` on the `wl_display`, on EGL 1.4 without them.
+    Native
+}
+
+/// Whether `extensions` (a whitespace-separated list) contains the exact extension `name`.
+fn has_extension(extensions: str, name: str) -> bool {
+    if name.is_empty() { return false }
+    let bytes: [u8] = extensions
+    let n = bytes.len()
+    let target: [u8] = name
+    let tlen = target.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') { i += 1 }
+        let start = i
+        while i < n && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\n' && bytes[i] != '\r' { i += 1 }
+        if i - start == tlen && bytes[start..i].eq(target) { return true }
+    }
+    false
+}
+
+/// The display path for a Wayland display, from whether EGL 1.5's entry points exist and the
+/// client extensions. `.None` leaves the choice to the other platforms (EGL 1.5 without
+/// `EGL_EXT_platform_wayland`).
+fn wayland_display_path(is_1_5: bool, extensions: str) -> Option<WaylandDisplayPath> {
+    if is_1_5 {
+        if has_extension(extensions, "EGL_EXT_platform_wayland") { .Some(.Platform) } else { .None }
+    } else if has_extension(extensions, "EGL_EXT_platform_base") && has_extension(extensions, "EGL_EXT_platform_wayland") {
+        .Some(.PlatformExt)
+    } else {
+        .Some(.Native)
+    }
+}
+
 /// What a surface needs to know of the instance it is from.
 @derive(Copy) struct EglPlatform {
     kind: WindowKind = .Unknown
@@ -197,38 +238,107 @@ priv fn EglContext.first_config(e: EglContext, attributes: Vec<i32>) -> bgpu_gl.
     if count[0] == 0 { bgpu_gl.EglConfig {} } else { found[0] }
 }
 
-/// One of these attributes and the surfaces of `surfaces`, preferably with 8 bits of each color. Without asking for that, one
-/// with 16 bits in all may come first.
-priv fn EglContext.config_for(e: EglContext, wanted: Vec<i32>, surfaces: i32) -> bgpu_gl.EglConfig needs { bgpu_hal.Gpu, std.Log } {
-    let attributes = wanted.clone()
-    // Once, with all its bits: EGL does not say what an attribute that is there twice means.
-    attributes.append_copy([bgpu_gl.EGL_SURFACE_TYPE, surfaces])
-    let deep = attributes.clone()
-    deep.append_copy([bgpu_gl.EGL_RED_SIZE, 8, bgpu_gl.EGL_GREEN_SIZE, 8, bgpu_gl.EGL_BLUE_SIZE, 8, bgpu_gl.EGL_NONE])
+/// One config tier: its name and up to 4 attribute ints (`len` valid).
+struct ConfigTier { name: str, attributes: [i32; 4], len: u64 }
+
+/// The config tiers, from the least to the most demanding: an off-screen config, one that can
+/// present to a window, one that is natively renderable.
+const CONFIG_TIERS: [ConfigTier; 3] = [
+    ConfigTier {
+        name: "off-screen",
+        attributes: [bgpu_gl.EGL_SURFACE_TYPE, bgpu_gl.EGL_PBUFFER_BIT, bgpu_gl.EGL_RENDERABLE_TYPE, bgpu_gl.EGL_OPENGL_ES2_BIT],
+        len: 4,
+    },
+    ConfigTier {
+        name: "presentation",
+        attributes: [bgpu_gl.EGL_SURFACE_TYPE, bgpu_gl.EGL_WINDOW_BIT, 0, 0],
+        len: 2,
+    },
+    ConfigTier {
+        name: "native-render",
+        attributes: [bgpu_gl.EGL_NATIVE_RENDERABLE, 1, 0, 0],
+        len: 2,
+    },
+]
+
+/// The lowest tier whose configs can present to a window of `kind`. Where EGL presents through
+/// the platform's own buffers (Android, Windows, and Wayland, whose `wl_egl_window` buffers
+/// drivers may not report as natively renderable), the presentation tier is enough; elsewhere a
+/// config must be natively renderable.
+fn presentable_tier(kind: WindowKind, is_android: bool = false) -> u64 {
+    if is_android || std.os.target() is std.os.Os.Windows || kind == WindowKind.Wayland { 1 } else { 2 }
+}
+
+/// Builds the combined `eglChooseConfig` attribute list for `tier_max`, folding all
+/// `EGL_SURFACE_TYPE` bits into a single attribute, appending `EGL_ALPHA_SIZE` 8 when `alpha`,
+/// and ending with `EGL_NONE`.
+priv fn tier_attributes(tiers: [ConfigTier], tier_max: u64, alpha: bool, drop_pbuffer: bool = false) -> Vec<i32> {
+    let attributes: Vec<i32> = Vec.with_capacity(9)
+    let surface_type = 0i32
+    for t in 0..tier_max + 1 {
+        let pairs = tiers[t].len / 2
+        for p in 0..pairs {
+            let k = tiers[t].attributes[p * 2]
+            let v = tiers[t].attributes[p * 2 + 1]
+            if k == bgpu_gl.EGL_SURFACE_TYPE {
+                surface_type |= v
+            } else {
+                attributes.push(k)
+                attributes.push(v)
+            }
+        }
+    }
+    if drop_pbuffer { surface_type &= ~bgpu_gl.EGL_PBUFFER_BIT }
+    // Duplicate EGL attribute keys are undefined and make Mesa return no configs.
+    attributes.push(bgpu_gl.EGL_SURFACE_TYPE)
+    attributes.push(surface_type)
+    if alpha {
+        attributes.push(bgpu_gl.EGL_ALPHA_SIZE)
+        attributes.push(8)
+    }
     attributes.push(bgpu_gl.EGL_NONE)
+    attributes
+}
+
+/// The most demanding tier of `tiers` for which `find` (`eglChooseConfig`, first match) returns a
+/// config, with that tier's index.
+fn choose_tier<C>(tiers: [ConfigTier], alpha: bool, find: |str, [i32]| -> Option<C> from { find }) -> Option<(C, u64)> {
+    for back in 0..tiers.len() {
+        let tier_max = tiers.len() - 1 - back
+        let attributes = tier_attributes(tiers, tier_max, alpha)
+        if find(tiers[tier_max].name, attributes) is .Some(config) { return .Some((config, tier_max)) }
+    }
+    .None
+}
+
+/// Tries `attributes` (ending in `EGL_NONE`) first with 8-bit RGB, then as given. Without asking
+/// for 8 bits of each color, a 16-bit config may come first.
+priv fn EglContext.config_with_depth(e: EglContext, attributes: Vec<i32>) -> bgpu_gl.EglConfig needs { bgpu_hal.Gpu, std.Log } {
+    let deep = attributes.clone()
+    if !deep.is_empty() { deep.truncate(deep.len() - 1) }
+    deep.append_copy([bgpu_gl.EGL_RED_SIZE, 8, bgpu_gl.EGL_GREEN_SIZE, 8, bgpu_gl.EGL_BLUE_SIZE, 8, bgpu_gl.EGL_NONE])
     let config = e.first_config(deep)
     if config.raw == 0 { e.first_config(attributes) } else { config }
 }
 
-/// The best configuration, and whether it can present to a window. Each tier asks for all that the ones before it do, but that
-/// a context which needs no surface can do without the one that is not a window, which Wayland has none of.
-priv fn EglContext.choose_config(e: EglContext, srgb: SrgbKind, is_surfaceless: bool) -> (bgpu_gl.EglConfig, bool) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
-    let names: [str; 3] = ["off-screen", "presentation", "native-render"]
-    for back in 0..3u64 {
-        let tier = 2 - back
-        std.Log.debug("\tTrying ${names[tier]}")
-        let wanted: Vec<i32> = [bgpu_gl.EGL_RENDERABLE_TYPE, bgpu_gl.EGL_OPENGL_ES2_BIT]
-        if tier == 2 { wanted.append_copy([bgpu_gl.EGL_NATIVE_RENDERABLE, bgpu_gl.EGL_TRUE.to_i32()]) }
-        if srgb != SrgbKind.None { wanted.append_copy([bgpu_gl.EGL_ALPHA_SIZE, 8]) }
-        let window = if tier == 0 { 0 } else { bgpu_gl.EGL_WINDOW_BIT }
-        let config = e.config_for(wanted, bgpu_gl.EGL_PBUFFER_BIT | window)
-        if config.raw == 0 && is_surfaceless && tier != 0 { config = e.config_for(wanted, window) }
+/// The best configuration, and whether it can present to a window of `kind`. Each tier asks for all
+/// that the ones before it do, but a context which needs no surface can do without pbuffers, which
+/// some Wayland drivers lack.
+priv fn EglContext.choose_config(e: EglContext, srgb: SrgbKind, is_surfaceless: bool, kind: WindowKind) -> (bgpu_gl.EglConfig, bool) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.InstanceError } {
+    let alpha = srgb != SrgbKind.None
+    for back in 0..CONFIG_TIERS.len() {
+        let tier = CONFIG_TIERS.len() - 1 - back
+        std.Log.debug("\tTrying ${CONFIG_TIERS[tier].name}")
+        let config = e.config_with_depth(tier_attributes(CONFIG_TIERS, tier, alpha))
+        if config.raw == 0 && is_surfaceless && tier != 0 {
+            config = e.config_with_depth(tier_attributes(CONFIG_TIERS, tier, alpha, true))
+        }
         if config.raw == 0 {
             std.Log.debug("No config found!")
             continue
         }
         if tier == 1 { std.Log.info("EGL says it can present to the window but not natively") }
-        return (config, tier >= if std.os.target() is std.os.Os.Windows { 1 } else { 2 })
+        return (config, tier >= presentable_tier(kind))
     }
     fail bgpu_hal.InstanceError { message: "unable to find an acceptable EGL framebuffer configuration" }
 }
@@ -281,7 +391,7 @@ priv fn EglContext.open(mut e: EglContext, mut p: EglPlatform, version: (i32, i3
         p.swap_with_damage = e.calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglSwapBuffersWithDamageEXT")).addr
     }
     let is_surfaceless = is_1_5 || extensions.contains("EGL_KHR_surfaceless_context")
-    let (config, supports_native_window) = e.choose_config(p.srgb_kind, is_surfaceless)?
+    let (config, supports_native_window) = e.choose_config(p.srgb_kind, is_surfaceless, p.kind)?
     p.config = config
     p.supports_native_window = supports_native_window
 
@@ -363,9 +473,40 @@ fn EglInstance.init(desc: bgpu_hal.InstanceDescriptor) -> EglInstance needs { bg
     try {
         let validates = desc.flags & bgpu_types.InstanceFlags.VALIDATION != 0
         // Null if EGL cannot say anything without a display.
-        let extensions = calls.query_string(bgpu_gl.EglDisplay {}, bgpu_gl.EGL_EXTENSIONS).to_str().split(" ")
+        let ext_str = calls.query_string(bgpu_gl.EglDisplay {}, bgpu_gl.EGL_EXTENSIONS).to_str()
+        let extensions = ext_str.split(" ")
         let p = EglPlatform { is_1_5: calls.version() >= 15 }
-        if choose_platform(desc.display, extensions, p.is_1_5, validates) is .Some(choice) {
+        let wayland_choice: Option<(u64, WaylandDisplayPath)> = match desc.display {
+            .Some(.Wayland { display: native }) => match wayland_display_path(p.is_1_5, ext_str) {
+                .Some(path) => .Some((native, path)),
+                .None => .None,
+            },
+            _ => .None,
+        }
+        if wayland_choice is .Some((native, way_path)) {
+            p.kind = .Wayland
+            match way_path {
+                .Platform => {
+                    std.Log.debug("Using Wayland platform")
+                    let attribs: [u64; 1] = [bgpu_gl.EGL_ATTRIB_NONE]
+                    e.display = calls.get_platform_display(PLATFORM_WAYLAND, bgpu_gl.Ptr { addr: native }, attribs)
+                    if e.display.raw == 0 { fail egl_failed(calls, "failed to get Wayland display") }
+                }
+                .PlatformExt => {
+                    std.Log.debug("Using Wayland platform through EGL_EXT_platform_base")
+                    let ext_fn = calls.get_proc_address(bgpu_gl.CStrPtr.of(c"eglGetPlatformDisplayEXT")).addr
+                    if ext_fn == 0 { fail bgpu_hal.InstanceError { message: "failed to get `eglGetPlatformDisplayEXT` proc address" } }
+                    let attribs: [i32; 1] = [bgpu_gl.EGL_NONE]
+                    e.display = System.egl_get_platform_display_ext(ext_fn, PLATFORM_WAYLAND, bgpu_gl.Ptr { addr: native }, attribs)
+                    if e.display.raw == 0 { fail egl_failed(calls, "failed to get Wayland display (eglGetPlatformDisplayEXT)") }
+                }
+                .Native => {
+                    std.Log.debug("Using Wayland through eglGetDisplay (EGL 1.4)")
+                    e.display = calls.get_display(bgpu_gl.Ptr { addr: native })
+                    if e.display.raw == 0 { fail egl_failed(calls, "failed to get Wayland display (eglGetDisplay)") }
+                }
+            }
+        } else if choose_platform(desc.display, extensions, p.is_1_5, validates) is .Some(choice) {
             std.Log.debug("Using ${choice.name} platform")
             p.kind = choice.kind
             e.display = calls.get_platform_display(choice.platform, bgpu_gl.Ptr { addr: choice.native }, choice.attributes)

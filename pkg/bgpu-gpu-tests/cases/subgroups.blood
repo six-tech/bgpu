@@ -18,6 +18,7 @@ fn subgroups(mut t: Tests) needs { Test } {
         }
     }
     if t.picks("pipeline_cache::pipeline_cache", with_feature(bgpu_types.Features.PIPELINE_CACHE)) { use_cache_twice(t.c()) }
+    if t.picks("pipeline_cache::pipeline_cache_gl_program_binaries", with_feature(bgpu_types.Features.PIPELINE_CACHE)) { gl_program_binaries(t.c()) }
     if t.picks("framebuffer_reuse::renderbuffer_to_texture_attachments", Params {}) { change_targets(t.c()) }
     if t.picks("compute_pass_transition_resources::compute_pass_transition_resources", Params {}) {
         let c = t.c()
@@ -59,15 +60,7 @@ priv fn run_masks(c: Context, source: str, tests: u64) needs { Test } {
 
 /// Makes the same pipeline with an empty cache, and then with one that has the data of the first.
 priv fn use_cache_twice(c: Context) needs { Test } {
-    let body = ""
-    for i in 0..256 { body = "$body    output[$i] = ${i}u;\n" }
-    let source = "@group(0) @binding(0)
-var<storage, read_write> output: array<u32>;
-
-@compute @workgroup_size(1)
-fn main() {
-$body}"
-    let module = c.device.create_shader_module(label: "shader", source: .Wgsl(source))
+    let module = c.device.create_shader_module(label: "shader", source: .Wgsl(shader_with_offset(0)))
     let data: Option<Vec<u8>> = .None
     for turn in 0..2 {
         let cache = if data is .Some(d) { c.device.create_pipeline_cache(label: "pipeline_cache", data: .Some(d), fallback: false) } else { c.device.create_pipeline_cache(label: "pipeline_cache", data: .None, fallback: false) }
@@ -77,6 +70,160 @@ $body}"
         if turn == 0 { data = c.device.get_pipeline_cache_data(cache) }
         check(data.is_some(), "the cache has data")
     }
+}
+
+priv const GL_CORE_HEADER: u64 = 64
+priv const GL_CORE_DATA_SIZE: u64 = 48
+priv const GL_CACHE_HEADER: u64 = 32
+
+priv struct GlCacheEntry { key: [u8; 16], format: u32, binary: Vec<u8> }
+
+priv fn shader_with_offset(offset: u64) -> str {
+    let body = ""
+    for i in 0..256u64 {
+        let value = i + offset
+        body = "$body    output[$i] = ${value}u;\n"
+    }
+    "@group(0) @binding(0)
+var<storage, read_write> output: array<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+$body}"
+}
+
+priv fn read_u32_le_test(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn gl_cache_entry(data: [u8]) -> GlCacheEntry needs { Test } {
+    check(data.len() >= GL_CORE_HEADER + GL_CACHE_HEADER + 24, "GL cache data has header and entry")
+    let hal = data[GL_CORE_HEADER..]
+    check(hal[0..8].eq(b"WGPUGLPB"), "GL cache magic")
+    check_same(read_u32_le_test(hal, 28), 1u32, "one entry")
+    let entry = hal[GL_CACHE_HEADER..]
+    let key: [u8; 16] = [
+        entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
+        entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15],
+    ]
+    let format = read_u32_le_test(entry, 16)
+    let length = read_u32_le_test(entry, 20).to_u64()
+    check(entry.len() >= 24 + length + 8, "entry payload length")
+    GlCacheEntry { key, format, binary: entry[24..24 + length].to_vec() }
+}
+
+@overflow(wrap) priv fn gl_cache_checksum(entry: GlCacheEntry) -> u64 {
+    let lane0: u64 = 0xcbf2_9ce4_8422_2325
+    let lane1: u64 = 0x6c62_272e_07bb_0142
+    let prime: u64 = 0x0000_0100_0000_01b3
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_le(16)
+    raw.push_bytes(entry.key)
+    raw.push_u32_le(entry.format)
+    raw.push_u64_le(entry.binary.len())
+    raw.push_bytes(entry.binary)
+    let bytes: [u8] = raw
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        lane0 = (lane0 ^ b) * prime
+        lane1 = (lane1 ^ b) * prime
+    }
+    lane0 ^ lane1.rotate_left(32)
+}
+
+priv fn with_gl_cache_entry(data: [u8], entry: GlCacheEntry) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data[0..GL_CORE_HEADER + GL_CACHE_HEADER])
+    out.push_bytes(entry.key)
+    out.push_u32_le(entry.format)
+    out.push_u32_le(entry.binary.len().to_u32())
+    out.push_bytes(entry.binary)
+    out.push_u64_le(gl_cache_checksum(entry))
+    let vec = std.bytes.Bytes.into_vec(move out)
+    let size = vec.len() - GL_CORE_HEADER
+    for i in 0..8u64 { vec[GL_CORE_DATA_SIZE + i] = ((size >> ((7 - i) * 8)) & 0xFF).to_u8() }
+    vec
+}
+
+priv fn run_offset_pipeline(c: Context, pipeline: bgpu.ComputePipeline) -> u64 needs { Test } {
+    let got = run_storage(c, pipeline, 1024)
+    check_same(got.len(), 256u64, "output length")
+    let offset = got[0].to_u64()
+    for i in 0..256u64 { check_same(got[i].to_u64(), i + offset, "element $i") }
+    offset
+}
+
+/// On GL the cache holds program binaries:
+/// - Swapping another shader's binary under a shader's key proves `glProgramBinary` loaded it.
+/// - Garbage binary rejected by the driver is recompiled and replaced in the cache.
+/// - Corrupt entry checksum is dropped and recompiled.
+/// - A program linked earlier without a cache is stored into a cache passed to a later pipeline.
+priv fn gl_program_binaries(c: Context) needs { Test } {
+    if !c.is_on(.Gl) { return }
+    let bgl = c.device.create_bind_group_layout(
+        label: "bind_group_layout",
+        entries: [bgpu_types.BindGroupLayoutEntry {
+            binding: 0, visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: .Some(1024) },
+        }],
+    )
+    let layout = c.device.create_pipeline_layout(label: "pipeline_layout", bind_group_layouts: [.Some(bgl)])
+
+    // The binaries of two shaders, one cache each.
+    let plain = c.device.create_pipeline_cache(label: "plain", data: .None, fallback: true)
+    let plain_mod = c.device.create_shader_module(label: "shader", source: .Wgsl(shader_with_offset(0)))
+    let plain_pipe = c.device.create_compute_pipeline(label: "pipeline", layout: .Some(layout), module: plain_mod, entry_point: "main", cache: .Some(plain))
+    check_same(run_offset_pipeline(c, plain_pipe), 0u64, "plain shader output")
+    let .Some(plain_data) = c.device.get_pipeline_cache_data(plain) else { return give_up("GL caches have data") }
+    let plain_entry = gl_cache_entry(plain_data)
+
+    let shifted = c.device.create_pipeline_cache(label: "shifted", data: .None, fallback: true)
+    let shifted_mod = c.device.create_shader_module(label: "shader", source: .Wgsl(shader_with_offset(1000)))
+    let shifted_pipe = c.device.create_compute_pipeline(label: "pipeline", layout: .Some(layout), module: shifted_mod, entry_point: "main", cache: .Some(shifted))
+    check_same(run_offset_pipeline(c, shifted_pipe), 1000u64, "shifted shader output")
+    let .Some(shifted_data) = c.device.get_pipeline_cache_data(shifted) else { return give_up("shifted GL cache has data") }
+    let shifted_entry = gl_cache_entry(shifted_data)
+    check(plain_entry.key != shifted_entry.key, "distinct shaders have distinct keys")
+
+    // 1. Plain shader's key with shifted shader's binary: loaded from cache, so outputs 1000.
+    let swapped_data = with_gl_cache_entry(plain_data, GlCacheEntry { key: plain_entry.key, format: shifted_entry.format, binary: shifted_entry.binary.clone() })
+    let swapped = c.device.create_pipeline_cache(label: "swapped", data: .Some(swapped_data), fallback: true)
+    let swapped_mod = c.device.create_shader_module(label: "shader", source: .Wgsl(shader_with_offset(0)))
+    let swapped_pipe = c.device.create_compute_pipeline(label: "pipeline", layout: .Some(layout), module: swapped_mod, entry_point: "main", cache: .Some(swapped))
+    check_same(run_offset_pipeline(c, swapped_pipe), 1000u64, "the pipeline used the cached binary instead of compiling its shader")
+
+    // 2. Valid entry with garbage binary rejected by driver: compiled instead, fresh binary replaces it.
+    let garbage: Vec<u8> = Vec.filled(64, 0xABu8)
+    let rejected_data = with_gl_cache_entry(plain_data, GlCacheEntry { key: plain_entry.key, format: plain_entry.format, binary: garbage.clone() })
+    let rejected = c.device.create_pipeline_cache(label: "rejected", data: .Some(rejected_data), fallback: true)
+    let rejected_mod = c.device.create_shader_module(label: "shader", source: .Wgsl(shader_with_offset(0)))
+    let rejected_pipe = c.device.create_compute_pipeline(label: "pipeline", layout: .Some(layout), module: rejected_mod, entry_point: "main", cache: .Some(rejected))
+    check_same(run_offset_pipeline(c, rejected_pipe), 0u64, "compiled after the rejection")
+    let .Some(replaced_data) = c.device.get_pipeline_cache_data(rejected) else { return give_up("rejected cache has replacement data") }
+    let replaced = gl_cache_entry(replaced_data)
+    check(replaced.key == plain_entry.key, "replaced key matches")
+    check(replaced.binary != garbage, "the rejected binary is gone")
+
+    // 3. Corrupt checksum: entry dropped, program compiled and re-stored.
+    let corrupt_bytes = plain_data.clone()
+    let last = corrupt_bytes.len() - 9
+    corrupt_bytes[last] ^= 0xFF
+    let corrupt = c.device.create_pipeline_cache(label: "corrupt", data: .Some(corrupt_bytes), fallback: true)
+    let corrupt_mod = c.device.create_shader_module(label: "shader", source: .Wgsl(shader_with_offset(0)))
+    let corrupt_pipe = c.device.create_compute_pipeline(label: "pipeline", layout: .Some(layout), module: corrupt_mod, entry_point: "main", cache: .Some(corrupt))
+    check_same(run_offset_pipeline(c, corrupt_pipe), 0u64, "compiled after corrupt checksum")
+    let .Some(corrupt_after) = c.device.get_pipeline_cache_data(corrupt) else { return give_up("corrupt cache has recompiled data") }
+    check(gl_cache_entry(corrupt_after).key == plain_entry.key, "recompiled binary key stored")
+
+    // 4. Shared program created without a cache is stored in a cache passed to a later pipeline.
+    let warm = c.device.create_pipeline_cache(label: "warm", data: .None, fallback: true)
+    let shared_mod = c.device.create_shader_module(label: "shader", source: .Wgsl(shader_with_offset(7)))
+    let first = c.device.create_compute_pipeline(label: "pipeline", layout: .Some(layout), module: shared_mod, entry_point: "main", cache: .None)
+    let second = c.device.create_compute_pipeline(label: "pipeline", layout: .Some(layout), module: shared_mod, entry_point: "main", cache: .Some(warm))
+    check_same(run_offset_pipeline(c, second), 7u64, "shared program ran")
+    c.device.drop(first)
+    let .Some(warm_data) = c.device.get_pipeline_cache_data(warm) else { return give_up("warm cache has data") }
+    check(!gl_cache_entry(warm_data).binary.is_empty(), "the shared program's binary was stored")
 }
 
 /// Draws with four samples, then with a depth buffer and then without, in one encoder.

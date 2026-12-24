@@ -195,3 +195,187 @@ test "recording asks for no memory once it has some, and command buffers are use
         CommandEncoder.close(move e)
     } }
 }
+
+// ---------------------------------------------------------------- EGL 1.4 Wayland & config tiers
+
+test "EGL Wayland display path handles EGL 1.5, EGL 1.4 EXT, and native fallback" {
+    let ext = "EGL_EXT_platform_base EGL_EXT_platform_wayland EGL_KHR_platform_wayland"
+    assert wayland_display_path(true, ext) == .Some(.Platform)
+    assert wayland_display_path(true, "EGL_EXT_platform_x11") == .None
+    assert wayland_display_path(true, "EGL_EXT_platform_wayland_x") == .None
+    // EGL 1.4, as on Mali drivers and Tizen TVs.
+    assert wayland_display_path(false, ext) == .Some(.PlatformExt)
+    assert wayland_display_path(false, "EGL_EXT_platform_wayland") == .Some(.Native)
+    assert wayland_display_path(false, "EGL_EXT_platform_base EGL_EXT_platform_wayland_x") == .Some(.Native)
+    assert wayland_display_path(false, "") == .Some(.Native)
+    assert has_extension("  EGL_A\tEGL_B\nEGL_C ", "EGL_B") && !has_extension("EGL_AB", "EGL_A") && !has_extension("EGL_A", "")
+}
+
+@derive(Copy, Eq) priv struct FakeConfig {
+    surface_type: i32
+    renderable_type: i32
+    native_renderable: bool
+    alpha_size: i32
+}
+
+priv fn fake_matches(c: FakeConfig, attributes: [i32]) -> bool {
+    let i = 0u64
+    while i < attributes.len() {
+        let k = attributes[i]
+        if k == bgpu_gl.EGL_NONE { return true }
+        let v = attributes[i + 1]
+        if k == bgpu_gl.EGL_SURFACE_TYPE {
+            if c.surface_type & v != v { return false }
+        } else if k == bgpu_gl.EGL_RENDERABLE_TYPE {
+            if c.renderable_type & v != v { return false }
+        } else if k == bgpu_gl.EGL_NATIVE_RENDERABLE {
+            if c.native_renderable != (v == 1) { return false }
+        } else if k == bgpu_gl.EGL_ALPHA_SIZE {
+            if c.alpha_size < v { return false }
+        } else {
+            return false
+        }
+        i += 2
+    }
+    true
+}
+
+priv fn first_fake_match(configs: [FakeConfig], attributes: [i32]) -> Option<FakeConfig> {
+    for i in 0..configs.len() { if fake_matches(configs[i], attributes) { return .Some(configs[i]) } }
+    .None
+}
+
+priv fn matched_tier(configs: [FakeConfig], alpha: bool) -> Option<u64> {
+    let found = choose_tier(CONFIG_TIERS, alpha, |_: str, attributes: [i32]| -> Option<FakeConfig> {
+        let surface_types = 0u64
+        let i = 0u64
+        while i + 1 < attributes.len() && attributes[i] != bgpu_gl.EGL_NONE {
+            if attributes[i] == bgpu_gl.EGL_SURFACE_TYPE { surface_types += 1 }
+            i += 2
+        }
+        assert surface_types == 1
+        first_fake_match(configs, attributes)
+    })
+    match found {
+        .Some((_, t)) => .Some(t),
+        .None => .None,
+    }
+}
+
+test "EGL config tiers combine SURFACE_TYPE once and let Wayland present on tier 1" {
+    let all_surfaces = bgpu_gl.EGL_WINDOW_BIT | bgpu_gl.EGL_PBUFFER_BIT
+    let mesa = FakeConfig { surface_type: all_surfaces, renderable_type: bgpu_gl.EGL_OPENGL_ES2_BIT, native_renderable: true, alpha_size: 8 }
+    // Window and pbuffer surfaces, but not natively renderable (Mali Wayland).
+    let mali = FakeConfig { native_renderable: false, ..mesa }
+    let pbuffer_only = FakeConfig { surface_type: bgpu_gl.EGL_PBUFFER_BIT, ..mali }
+    let no_alpha = FakeConfig { alpha_size: 0, ..mesa }
+    let native_tier = CONFIG_TIERS.len() - 1
+    assert matched_tier([mesa], true) == .Some(native_tier)
+    assert matched_tier([mali, mesa], true) == .Some(native_tier)
+    assert matched_tier([mali], true) == .Some(1)
+    assert matched_tier([pbuffer_only], false) == .Some(0)
+    assert matched_tier([no_alpha], true) == .None
+    let empty: Vec<FakeConfig> = []
+    assert matched_tier(empty, false) == .None
+
+    // Presentation tier presents on Wayland and Android; X11 requires native rendering on non-Windows.
+    assert 1 >= presentable_tier(.Wayland)
+    assert 0 < presentable_tier(.Wayland)
+    assert presentable_tier(.X11, true) == 1
+    if !(std.os.target() is std.os.Os.Windows) {
+        assert presentable_tier(.X11) == 2
+        assert presentable_tier(.Unknown) == 2
+    }
+}
+
+test "EGL window render_buffer retries once with EGL_BACK_BUFFER on BadAttribute or BadMatch" {
+    let back = bgpu_gl.EGL_BACK_BUFFER
+    let single = bgpu_gl.EGL_SINGLE_BUFFER
+    assert render_buffer(.AngleX11) == back
+    assert render_buffer(.Wayland, true) == back
+    if std.os.target() is std.os.Os.Linux {
+        assert render_buffer(.Wayland) == single
+        assert render_buffer(.X11) == single
+    }
+    assert render_buffer_retry(single, bgpu_gl.EGL_BAD_ATTRIBUTE) == .Some(back)
+    assert render_buffer_retry(single, bgpu_gl.EGL_BAD_MATCH) == .Some(back)
+    assert render_buffer_retry(single, bgpu_gl.EGL_BAD_NATIVE_WINDOW) == .None
+    assert render_buffer_retry(back, bgpu_gl.EGL_BAD_ATTRIBUTE) == .None
+}
+
+// ---------------------------------------------------------------- GLES pipeline cache
+
+priv fn sample_cache_entries() -> Map<BinaryKey, Binary> {
+    let adapter = adapter_key("llvmpipe", "OpenGL ES 3.2 Mesa")
+    let entries: Map<BinaryKey, Binary> = Map.new()
+    let data0: Vec<u8> = [i.to_u8() for i in 0..200u64]
+    let _ = entries.insert(BinaryKey.of(program_key(adapter, ["vertex", "fragment"])), Binary { format: 0x8741, data: move data0 })
+    let _ = entries.insert(BinaryKey.of(program_key(adapter, ["compute"])), Binary { format: 0x8741, data: [7, 7, 7] })
+    entries
+}
+
+test "GLES pipeline cache keys cover sources, order, adapter, and known FNV-1a vector" {
+    let mali = adapter_key("Mali-G52", "OpenGL ES 3.2 v1.r26")
+    let other_driver = adapter_key("Mali-G52", "OpenGL ES 3.2 v1.r32")
+    assert mali != other_driver
+    let key = program_key(mali, ["a", "b"])
+    assert key == program_key(mali, ["a", "b"])
+    assert key != program_key(mali, ["b", "a"])
+    assert key != program_key(mali, ["ab", ""])
+    assert key != program_key(other_driver, ["a", "b"])
+    // Fixed across runs and builds: FNV-1a-64("a") = 0xaf63_dc4c_8601_ec8c.
+    let h = StableHasher.new()
+    h.write(b"a")
+    let digest = h.finish()
+    let want: [u8; 8] = [0x8c, 0xec, 0x01, 0x86, 0x4c, 0xdc, 0x63, 0xaf]
+    assert digest[0..8].eq(want)
+}
+
+test "GLES pipeline cache data round-trips deterministically" {
+    let adapter = adapter_key("llvmpipe", "OpenGL ES 3.2 Mesa")
+    let entries = sample_cache_entries()
+    let data = encode_pipeline_cache(adapter, entries)
+    let decoded = decode_pipeline_cache(adapter, data)
+    assert decoded.len() == entries.len()
+    entries.for_each(|k: BinaryKey, b: Binary| { assert decoded.get_cloned(k) == .Some(b.clone()) })
+
+    // Reversed insertion order still encodes identically (keys are sorted lexicographically).
+    let rev: Map<BinaryKey, Binary> = Map.new()
+    let _ = rev.insert(BinaryKey.of(program_key(adapter, ["compute"])), Binary { format: 0x8741, data: [7, 7, 7] })
+    let data0: Vec<u8> = [i.to_u8() for i in 0..200u64]
+    let _ = rev.insert(BinaryKey.of(program_key(adapter, ["vertex", "fragment"])), Binary { format: 0x8741, data: move data0 })
+    assert encode_pipeline_cache(adapter, rev) == data
+
+    let empty: Map<BinaryKey, Binary> = Map.new()
+    assert decode_pipeline_cache(adapter, encode_pipeline_cache(adapter, empty)).len() == 0
+}
+
+test "GLES pipeline cache stale, corrupt, or truncated data falls back cleanly" {
+    let adapter = adapter_key("llvmpipe", "OpenGL ES 3.2 Mesa")
+    let entries = sample_cache_entries()
+    let data = encode_pipeline_cache(adapter, entries)
+    let other = adapter_key("llvmpipe", "OpenGL ES 3.2 Mesa 25")
+    assert decode_pipeline_cache(other, data).len() == 0
+
+    let bad_magic = data.clone()
+    bad_magic[0] ^= 1
+    assert decode_pipeline_cache(adapter, bad_magic).len() == 0
+
+    let bad_version = data.clone()
+    bad_version[8] = 9
+    assert decode_pipeline_cache(adapter, bad_version).len() == 0
+
+    assert decode_pipeline_cache(adapter, data[0..10]).len() == 0
+    assert decode_pipeline_cache(adapter, []).len() == 0
+
+    // A flipped byte in the first entry's binary drops that entry only.
+    let flipped = data.clone()
+    flipped[8 + 4 + 16 + 4 + 16 + 8 + 1] ^= 0xFF
+    let decoded = decode_pipeline_cache(adapter, flipped)
+    assert decoded.len() == 1
+    decoded.for_each(|k: BinaryKey, b: Binary| { assert entries.get_cloned(k) == .Some(b.clone()) })
+
+    // A truncated entry ends the list; earlier entries stay.
+    let trunc = decode_pipeline_cache(adapter, data[0..data.len() - 4])
+    assert trunc.len() == 1
+}
