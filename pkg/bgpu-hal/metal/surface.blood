@@ -104,7 +104,7 @@ fn Surface.capabilities(s: Surface, formats: FormatCaps) -> bgpu_hal.SurfaceCapa
     if formats.format_rgb10a2_unorm_all { all.push(.Rgb10a2Unorm) }
     let bounds = s.layer_.bounds(s.objc)
     let scale = s.layer_.contents_scale(s.objc)
-    let supports_display_sync = s.objc.responds(s.layer_.raw, c"setDisplaySyncEnabled:")
+    let supports_display_sync = !s.objc.is_ios() && s.objc.responds(s.layer_.raw, c"setDisplaySyncEnabled:")
     bgpu_hal.SurfaceCapabilities {
         formats: [bgpu_types.SurfaceFormatCapabilities { format: f, color_spaces: color_spaces_of(f) } for f in all],
         min_frame_latency: 1, max_frame_latency: 2,
@@ -166,7 +166,7 @@ fn Surface.configure(s: Surface, device: Device, config: bgpu_hal.SurfaceConfigu
     l.set_drawable_size(o, bgpu_metal.CGSize { width: config.extent.width.to_f64(), height: config.extent.height.to_f64() })
     // `nextDrawable` waits for one instead of giving none after a second.
     l.set_allows_next_drawable_timeout(o, false)
-    if o.responds(l.raw, c"setDisplaySyncEnabled:") {
+    if !o.is_ios() && o.responds(l.raw, c"setDisplaySyncEnabled:") {
         l.set_display_sync_enabled(o, config.present_mode is .Fifo)
     }
 }

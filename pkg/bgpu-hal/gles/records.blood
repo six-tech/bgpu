@@ -70,19 +70,21 @@ fn Device.create_texture_view(_d: Device, texture: bgpu_hal.Texture, desc: bgpu_
 
 // ---------------------------------------------------------------- buffers
 
-/// A buffer's `raw` is its name with these beside it, or the address of its bytes if it has none and `BUFFER_EMULATED`.
+/// A buffer's `raw` is its GL name (bits 0..31) + map flags (bits 32..47) + flag bits, or a
+/// 32-bit `d.maps` slab slot (bits 0..31) + `BUFFER_EMULATED` when backed by CPU heap memory
+/// (keeping the full 64-bit heap pointer in `MapState.data` so ARM64 TBI / Android Scudo
+/// pointer tags in bits 56..63 are never modified).
 const BUFFER_EMULATED: u64 = 1 << 63
 /// It was made to be an index buffer, which some contexts want nothing else of.
 const BUFFER_IS_INDEX: u64 = 1 << 62
 /// The name is the caller's.
 const BUFFER_BORROWED: u64 = 1 << 61
-priv const ADDRESS_MASK: u64 = (1 << 61) - 1
 
 /// The flags of `glMapBufferRange` for it.
 @inline fn map_flags(b: bgpu_hal.Buffer) -> u32 { ((b.raw >> 32) & 0xFFFF).to_u32() }
 @inline fn is_emulated(raw: u64) -> bool { raw & BUFFER_EMULATED != 0 }
-/// The bytes of a buffer that is only in the CPU's memory.
-@inline fn emulated_bytes(raw: u64) -> bgpu_vk.Ptr { bgpu_vk.Ptr { addr: raw & ADDRESS_MASK } }
+/// The `d.maps` slab slot of a buffer that is only in the CPU's memory.
+@inline fn emulated_slot(raw: u64) -> u32 { raw.to_u32() }
 /// Its name. A buffer in the CPU's memory cannot be bound.
 @inline fn buffer_name(b: bgpu_hal.Buffer) -> u32 {
     assert !is_emulated(b.raw)
