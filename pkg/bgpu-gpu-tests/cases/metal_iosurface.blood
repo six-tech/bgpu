@@ -1,0 +1,296 @@
+/// Live macOS/iOS Metal interop GPU tests:
+/// - `bgpu_hal.metal.texture_from_iosurface`: create `IOSurface`, render into `MTLTexture` via
+///   both clear and WGSL render pipeline, verify exact BGRA pixels from direct `IOSurface` CPU
+///   mapping AND `bgpu` readback buffer.
+/// - `bgpu.Instance.create_surface_from_metal_layer`: wrap a live `CAMetalLayer`, inspect
+///   capabilities, and configure it.
+/// - `bgpu.Instance.try_backend(.Metal)`: initialize Metal explicitly and enumerate an adapter.
+namespace bgpu_gpu_tests
+
+priv shareable extern service IoSurfaceFfi {
+    @indirect fn cf_dict_create_mutable(fp: u64, alloc: u64, cap: i64, key_cb: u64, val_cb: u64) -> u64
+    @indirect fn cf_dict_set_value(fp: u64, dict: u64, key: u64, val: u64)
+    @indirect fn cf_number_create(fp: u64, alloc: u64, kind: i64, @ptr val: [i32]) -> u64
+    @indirect fn cf_release(fp: u64, obj: u64)
+    @indirect fn iosurface_create(fp: u64, props: u64) -> u64
+    @indirect fn iosurface_lock(fp: u64, surface: u64, options: u32, seed: u64) -> i32
+    @indirect fn iosurface_unlock(fp: u64, surface: u64, options: u32, seed: u64) -> i32
+    @indirect fn iosurface_get_base_address(fp: u64, surface: u64) -> u64
+    @indirect fn iosurface_get_bytes_per_row(fp: u64, surface: u64) -> u64
+}
+
+priv const CF_NUMBER_SINT32_TYPE: i64 = 3
+priv const IOSURFACE_LOCK_READ_ONLY: u32 = 1
+/// FourCC `'BGRA'` (`0x42475241`).
+priv const PIXEL_FORMAT_BGRA: i32 = 0x42475241
+
+priv const SOLID_SHADER_WGSL: str = """
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx << 1u) & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32(idx & 2u) * 2.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.2, 0.6, 1.0, 1.0);
+}
+"""
+
+priv fn cf_string_global(name: std.ffi.CStr) -> u64 needs { bgpu_metal.Runtime } {
+    let sym = bgpu_metal.symbol(name)
+    if sym == 0 { return 0 }
+    let word: [u64; 1] = [0]
+    bgpu_metal.Ptr { addr: sym }.read_words(mut word)
+    word[0]
+}
+
+priv fn dict_put_i32(dict: u64, key_sym: std.ffi.CStr, value: i32) -> bool needs { bgpu_metal.Runtime, IoSurfaceFfi } {
+    let key = cf_string_global(key_sym)
+    let make_num = bgpu_metal.symbol(c"CFNumberCreate")
+    let set_val = bgpu_metal.symbol(c"CFDictionarySetValue")
+    let release = bgpu_metal.symbol(c"CFRelease")
+    if key == 0 || make_num == 0 || set_val == 0 || release == 0 { return false }
+    let buf: [i32; 1] = [value]
+    let num = IoSurfaceFfi.cf_number_create(make_num, 0, CF_NUMBER_SINT32_TYPE, buf)
+    if num == 0 { return false }
+    IoSurfaceFfi.cf_dict_set_value(set_val, dict, key, num)
+    IoSurfaceFfi.cf_release(release, num)
+    true
+}
+
+priv fn create_bgra_iosurface(width: u32, height: u32) -> u64 needs { bgpu_metal.Runtime, IoSurfaceFfi } {
+    let create_dict = bgpu_metal.symbol(c"CFDictionaryCreateMutable")
+    let key_cb = bgpu_metal.symbol(c"kCFTypeDictionaryKeyCallBacks")
+    let val_cb = bgpu_metal.symbol(c"kCFTypeDictionaryValueCallBacks")
+    let create_surf = bgpu_metal.symbol(c"IOSurfaceCreate")
+    let release = bgpu_metal.symbol(c"CFRelease")
+    if create_dict == 0 || key_cb == 0 || val_cb == 0 || create_surf == 0 || release == 0 { return 0 }
+    let dict = IoSurfaceFfi.cf_dict_create_mutable(create_dict, 0, 6, key_cb, val_cb)
+    if dict == 0 { return 0 }
+    let bpr = (width * 4).to_i32()
+    let alloc_size = (width * height * 4).to_i32()
+    let ok = dict_put_i32(dict, c"kIOSurfaceWidth", width.to_i32())
+        && dict_put_i32(dict, c"kIOSurfaceHeight", height.to_i32())
+        && dict_put_i32(dict, c"kIOSurfaceBytesPerElement", 4)
+        && dict_put_i32(dict, c"kIOSurfaceBytesPerRow", bpr)
+        && dict_put_i32(dict, c"kIOSurfaceAllocSize", alloc_size)
+        && dict_put_i32(dict, c"kIOSurfacePixelFormat", PIXEL_FORMAT_BGRA)
+    let surf = if ok { IoSurfaceFfi.iosurface_create(create_surf, dict) } else { 0 }
+    IoSurfaceFfi.cf_release(release, dict)
+    surf
+}
+
+priv fn release_cf(obj: u64) needs { bgpu_metal.Runtime, IoSurfaceFfi } {
+    if obj == 0 { return }
+    let release = bgpu_metal.symbol(c"CFRelease")
+    if release != 0 { IoSurfaceFfi.cf_release(release, obj) }
+}
+
+priv fn check_iosurface_pixels(surface: u64, width: u32, height: u32, expected: [u8; 4], label: str) needs { Test } {
+    let lock_fp = bgpu_metal.symbol(c"IOSurfaceLock")
+    let unlock_fp = bgpu_metal.symbol(c"IOSurfaceUnlock")
+    let base_fp = bgpu_metal.symbol(c"IOSurfaceGetBaseAddress")
+    let bpr_fp = bgpu_metal.symbol(c"IOSurfaceGetBytesPerRow")
+    check(lock_fp != 0 && unlock_fp != 0 && base_fp != 0 && bpr_fp != 0, "$label: IOSurface symbols loaded")
+    let lr = IoSurfaceFfi.iosurface_lock(lock_fp, surface, IOSURFACE_LOCK_READ_ONLY, 0)
+    check_same(lr, 0i32, "$label: IOSurfaceLock succeeded")
+    let base = IoSurfaceFfi.iosurface_get_base_address(base_fp, surface)
+    let bpr = IoSurfaceFfi.iosurface_get_bytes_per_row(bpr_fp, surface)
+    check(base != 0 && bpr >= width.to_u64() * 4, "$label: valid IOSurface base address and bytesPerRow")
+    let want_u32: u32 = expected[0].to_u32()
+        | (expected[1].to_u32() << 8)
+        | (expected[2].to_u32() << 16)
+        | (expected[3].to_u32() << 24)
+    let want_u64: u64 = want_u32.to_u64() | (want_u32.to_u64() << 32)
+    let words: [u64; 2] = [0, 0]
+    for row in 0u64..height.to_u64() {
+        let row_addr = base + row * bpr
+        bgpu_metal.Ptr { addr: row_addr }.read_words(mut words)
+        check_same(words[0], want_u64, "$label: row $row pixels 0..2 match BGRA")
+        check_same(words[1], want_u64, "$label: row $row pixels 2..4 match BGRA")
+    }
+    let ur = IoSurfaceFfi.iosurface_unlock(unlock_fp, surface, IOSURFACE_LOCK_READ_ONLY, 0)
+    check_same(ur, 0i32, "$label: IOSurfaceUnlock succeeded")
+}
+
+/// Live Metal test: create an `IOSurface`, wrap via `bgpu_hal.metal.texture_from_iosurface`,
+/// draw into it with both a WGSL render pipeline and a render-pass clear, and assert exact BGRA
+/// pixels via BOTH direct `IOSurface` CPU readback AND `bgpu` `Readback`.
+fn metal_iosurface_render_readback(c: Context) needs { Test } {
+    if !(std.os.target() is std.os.Os.MacOs) || !c.is_on(.Metal) { return }
+    let width: u32 = 4
+    let height: u32 = 4
+    let surf = create_bgra_iosurface(width, height)
+    check(surf != 0, "IOSurfaceCreate returned non-null IOSurfaceRef")
+    defer release_cf(surf)
+
+    let size = bgpu_types.Extent3d { width, height, depth_or_array_layers: 1 }
+    let empty_formats: [bgpu_types.TextureFormat; 0] = []
+    let hal_desc = bgpu_hal.TextureDescriptor {
+        label: .Some("metal_iosurface_live"),
+        size,
+        format: .Bgra8Unorm,
+        usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC,
+        view_formats: empty_formats,
+    }
+    let hal_res = c.device.with_hal(|mut x: bgpu_core.Locked| -> Result<bgpu_hal.Texture, bgpu_hal.DeviceError> {
+        try { bgpu_hal.metal.texture_from_iosurface(x.gear[0].hal, bgpu_metal.Ptr { addr: surf }, 0, hal_desc)? }
+    })
+    let hal_tex = match hal_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            give_up("texture_from_iosurface failed: ${e.text()}")
+            return
+        }
+    }
+    let tex_desc = bgpu_types.TextureDescriptor {
+        label: "metal_iosurface_live",
+        size,
+        format: .Bgra8Unorm,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC,
+    }
+    let texture = c.device.create_texture_from_hal(hal_tex, tex_desc, bgpu_types.TextureUses.UNINITIALIZED, true)
+    let view = c.device.create_view(texture)
+
+    // Pass 1: Draw solid blue-cyan (r: 0.2, g: 0.6, b: 1.0, a: 1.0) -> BGRA [255, 153, 51, 255] via WGSL pipeline.
+    let module = c.device.create_shader_module(label: "solid_iosurface_wgsl", source: .Wgsl(SOLID_SHADER_WGSL))
+    let pipeline = c.device.create_render_pipeline(
+        label: "solid_iosurface_pipeline",
+        vertex: .{ module: module, entry_point: "vs_main" },
+        fragment: .Some(.{
+            module: module,
+            entry_point: "fs_main",
+            targets: [.Some(.{ format: .Bgra8Unorm })],
+        }),
+    )
+    let readback = Readback.new(c, texture)
+    let enc = c.device.create_command_encoder()
+    let pass = enc.begin_render_pass(color_attachments: [.Some(bgpu.RenderPassColorAttachment {
+        view,
+        ops: .{ load: .Clear(bgpu_types.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: .Store },
+    })])
+    pass.set_pipeline(pipeline)
+    pass.draw(0..3, 0..1)
+    pass.end(mut enc)
+    readback.copy_from(c, mut enc, texture)
+    submit(c, move enc)
+    wait(c)
+
+    // Verify exact BGRA pixels from direct IOSurface CPU mapping AND bgpu Readback.
+    check_iosurface_pixels(surf, width, height, [255u8, 153, 51, 255], "WGSL render pass")
+    let want_bytes: Vec<u8> = []
+    for _ in 0u64..16u64 {
+        want_bytes.push(255u8)
+        want_bytes.push(153u8)
+        want_bytes.push(51u8)
+        want_bytes.push(255u8)
+    }
+    readback.expect(c, want_bytes)
+
+    // Pass 2: Clear to pure green (r: 0.0, g: 1.0, b: 0.0, a: 1.0) -> BGRA [0, 255, 0, 255] and re-verify IOSurface.
+    let enc2 = c.device.create_command_encoder()
+    let pass2 = enc2.begin_render_pass(color_attachments: [.Some(bgpu.RenderPassColorAttachment {
+        view,
+        ops: .{ load: .Clear(bgpu_types.Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }), store: .Store },
+    })])
+    pass2.end(mut enc2)
+    submit(c, move enc2)
+    wait(c)
+    check_iosurface_pixels(surf, width, height, [0u8, 255, 0, 255], "clear pass")
+
+    c.device.drop(view)
+    c.device.destroy(texture)
+    c.device.drop(texture)
+    wait(c)
+}
+
+/// Live Metal test: `Instance.try_backend(.Metal)` and `Instance.create_surface_from_metal_layer`.
+fn metal_layer_surface_and_try_backend(_c: Context) needs { Test } {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    let inst = try { bgpu.Instance.try_backend(.Metal)? } catch { e => {
+        give_up("Instance.try_backend(.Metal) failed: ${e.message}")
+        return
+    } }
+    check((inst.active_backends() & bgpu_types.Backends.METAL) != 0, "try_backend(.Metal) activated Metal")
+    let adapters = inst.enumerate_adapters(bgpu_types.Backends.METAL)
+    check(adapters.len_linear() > 0, "try_backend(.Metal) enumerated at least one Metal adapter")
+    let adapter = try { adapters.pop_linear()? } catch { NotFound { .. } => {
+        adapters.drain_with(|move a: bgpu.Adapter| { a.close() })
+        inst.close()
+        give_up("no Metal adapter available")
+        return
+    } }
+    adapters.drain_with(|move a: bgpu.Adapter| { a.close() })
+    check(adapter.get_info().backend == .Metal, "adapter backend is Metal")
+
+    let objc = try { bgpu_metal.Objc.load()? } catch { bgpu_metal.LoadError { .. } => {
+        adapter.close()
+        inst.close()
+        give_up("bgpu_metal.Objc.load() failed")
+        return
+    } }
+    let pool = objc.open_pool()
+    let layer = bgpu_metal.CAMetalLayer.new(objc)
+    check(!layer.is_null(), "CAMetalLayer.new returned non-null")
+    layer.set_contents_scale(objc, 2.0)
+    layer.set_frame(objc, bgpu_metal.CGRect {
+        origin: bgpu_metal.CGPoint { x: 0.0, y: 0.0 },
+        size: bgpu_metal.CGSize { width: 64.0, height: 64.0 },
+    })
+
+    let surface = try { inst.create_surface_from_metal_layer(layer.raw)? } catch { e => {
+        objc.release(layer.raw)
+        objc.close_pool(move pool)
+        adapter.close()
+        inst.close()
+        give_up("create_surface_from_metal_layer failed: ${e.message}")
+        return
+    } }
+    let caps = surface.get_capabilities(adapter)
+    check(caps.formats.contains(.Bgra8Unorm), "CAMetalLayer surface supports Bgra8Unorm")
+    check(caps.present_modes.contains(.Fifo), "CAMetalLayer surface supports Fifo present mode")
+
+    let dev = try { adapter.request_device()? } catch { e => {
+        surface.close()
+        objc.release(layer.raw)
+        objc.close_pool(move pool)
+        adapter.close()
+        inst.close()
+        give_up("adapter.request_device failed: ${e.message}")
+        return
+    } }
+    let cfg = bgpu_types.SurfaceConfiguration {
+        format: .Bgra8Unorm,
+        width: 128,
+        height: 128,
+        present_mode: .Fifo,
+    }
+    surface.configure(dev, cfg)
+    check(surface.get_configuration() is .Some(_), "CAMetalLayer surface configured")
+
+    surface.close()
+    dev.close()
+    objc.release(layer.raw)
+    objc.close_pool(move pool)
+    adapter.close()
+    inst.close()
+}
+
+test "metal_iosurface live render readback, CAMetalLayer surface, and Instance.try_backend(.Metal)" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } {
+        provide { std.sys.Host, bgpu.Gpu, D3d11, IoSurfaceFfi, LogToStderr, std.tasks.PoolTasks } {
+            let inst = bgpu.Instance.try_backend(.Metal)?
+            errdefer bgpu.Instance.close(move inst)
+            let adapter = inst.request_adapter(.{ backends: bgpu_types.Backends.METAL })?
+            errdefer bgpu.Adapter.close(move adapter)
+            let device = adapter.request_device()?
+            let ctx = Context { instance: move inst, adapter: move adapter, device: move device }
+            metal_iosurface_render_readback(ctx)
+            metal_layer_surface_and_try_backend(ctx)
+            ctx.close()
+        }
+    }
+}

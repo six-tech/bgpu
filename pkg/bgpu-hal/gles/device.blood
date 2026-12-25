@@ -51,16 +51,17 @@ fn Adapter.open(a: Adapter, features: bgpu_types.Features) -> bgpu_hal.OpenDevic
     g.buffer_data(bgpu_gl.COPY_READ_BUFFER, ZERO_BUFFER_SIZE.to_i64(), bgpu_gl.At.bytes(zeros), bgpu_gl.STATIC_DRAW)
     bgpu_gl.keep(zeros)
 
+    let maps: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<MapState>>> = std.sync.Shared.new_mutex(bgpu_hal.Slab.new<MapState>())
     let fences: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>> = std.sync.Shared.new_mutex(bgpu_hal.Slab.new<FenceState>())
     let recorded: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>> = std.sync.Shared.new_mutex(bgpu_hal.Slab.new<Recorded>())
     let queue = Queue {
         common: c.to_owned(), features, draw_fbo, copy_fbo, zero_buffer, clear_program,
         clips_depth: bgpu_hal.vulkan.has(features, bgpu_types.Features.DEPTH_CLIP_CONTROL), draws_lines: bgpu_hal.vulkan.has(features, bgpu_types.Features.POLYGON_MODE_LINE),
-        fences: fences.share(), recorded: recorded.share(),
+        maps: maps.share(), fences: fences.share(), recorded: recorded.share(),
     }
     let device = Device {
         common: c.to_owned(), main_vao,
-        maps: std.sync.Shared.new_mutex(bgpu_hal.Slab.new<MapState>()),
+        maps: move maps,
         group_layouts: std.sync.Shared.new_mutex(bgpu_hal.dx12.SharedTable.new<Vec<bgpu_types.BindGroupLayoutEntry>>()),
         pipeline_layouts: std.sync.Shared.new_mutex(bgpu_hal.dx12.SharedTable.new<LayoutOptions>()),
         shaders: std.sync.Shared.new_mutex(bgpu_hal.dx12.SharedTable.new<ShaderModule>()),
@@ -148,8 +149,9 @@ fn Device.create_buffer(d: Device, desc: bgpu_hal.BufferDescriptor) -> (bgpu_hal
     if emulates && desc.usage & bgpu_types.BufferUses.MAP_WRITE != 0 {
         let data = bgpu_vk.Ptr.alloc_zeroed(desc.size)
         if data.is_null() { fail bgpu_hal.DeviceError.OutOfMemory }
+        let slot = d.remember(MapState { data, size: desc.size })
         d.count_one_more(false)
-        return (bgpu_hal.Buffer { raw: data.addr | BUFFER_EMULATED | index_bit(desc.usage) }, desc.size)
+        return (bgpu_hal.Buffer { raw: slot.to_u64() | BUFFER_EMULATED | index_bit(desc.usage), memory: slot }, desc.size)
     }
     if desc.size > 0x7FFF_FFFF { fail bgpu_hal.DeviceError.OutOfMemory }
     let is_coherent = desc.memory_flags & bgpu_hal.MemoryFlags.PREFER_COHERENT != 0
@@ -192,7 +194,9 @@ fn Device.destroy_buffer(d: Device, b: bgpu_hal.Buffer) needs { bgpu_hal.Gpu } {
     if b.raw == 0 { return }
     d.count_one_less(false)
     if is_emulated(b.raw) {
-        emulated_bytes(b.raw).free_heap()
+        if std.sync.Shared.with_mutex(d.maps, |mut t: bgpu_hal.Slab<MapState>| -> Option<MapState> { t.remove(emulated_slot(b.raw)) }) is .Some(m) {
+            if !m.data.is_null() { m.data.free_heap() }
+        }
         return
     }
     if std.sync.Shared.with_mutex(d.maps, |mut t: bgpu_hal.Slab<MapState>| -> Option<MapState> { t.remove(b.memory) }) is .Some(m) { if !m.data.is_null() { m.data.free_heap() } }
@@ -222,7 +226,7 @@ priv fn Device.set_map_state(d: Device, b: bgpu_hal.Buffer, m: MapState) { std.s
 
 fn Device.map_buffer(d: Device, b: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) -> bgpu_hal.BufferMapping needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
     // The queue reads these bytes themselves.
-    if is_emulated(b.raw) { return bgpu_hal.BufferMapping { ptr: emulated_bytes(b.raw).add(range.start), is_coherent: true } }
+    if is_emulated(b.raw) { return bgpu_hal.BufferMapping { ptr: d.map_state(b).data.add(range.start), is_coherent: true } }
     let is_coherent = map_flags(b) & bgpu_gl.MAP_COHERENT_BIT != 0
     let c = d.base()
     let target = buffer_target(b.raw)

@@ -461,3 +461,16 @@ test "POSIX semaphore loader retains fallback library handle until caller closes
     )
     assert !posix_sem_is_available(sem3) && lib3 is .None && opened == 2 && closed == 1
 }
+
+test "emulated GLES buffer slab handles preserve ARM64 TBI/Scudo tagged heap pointers verbatim" {
+    let tagged_ptr = bgpu_vk.Ptr { addr: 0xb400_006e_ddea_d890u64 }
+    let slab = bgpu_hal.Slab.new<MapState>()
+    let slot = slab.insert(MapState { data: tagged_ptr, size: 1024 })
+    let raw = slot.to_u64() | BUFFER_EMULATED | BUFFER_IS_INDEX
+    assert is_emulated(raw)
+    assert emulated_slot(raw) == slot
+    assert buffer_target(raw) == bgpu_gl.ELEMENT_ARRAY_BUFFER
+    let stored = slab.at(emulated_slot(raw)) ?? MapState {}
+    assert stored.data.addr == 0xb400_006e_ddea_d890u64
+    assert stored.size == 1024
+}

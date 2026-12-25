@@ -6,6 +6,10 @@ namespace bgpu_hal.gles
 
 @inline priv fn whole(low: u32, high: u32) -> u64 { low.to_u64() | (high.to_u64() << 32) }
 
+priv fn Queue.emulated_bytes(q: Queue, raw: u64) -> bgpu_vk.Ptr {
+    std.sync.Shared.with_mutex(q.maps, |mut t: bgpu_hal.Slab<MapState>| -> bgpu_vk.Ptr { (t.at(emulated_slot(raw)) ?? MapState {}).data })
+}
+
 fn Queue.move_data(q: Queue, mut w: Walk, r: Recorded, i: u64) needs { bgpu_hal.Gpu, std.Log } {
     let c = r.commands[i]
     match c.op & 0xFF {
@@ -29,7 +33,7 @@ fn Queue.move_data(q: Queue, mut w: Walk, r: Recorded, i: u64) needs { bgpu_hal.
 
 priv fn Queue.clear_buffer(q: Queue, raw: u64, start: u32, end: u32) needs { bgpu_hal.Gpu } {
     if is_emulated(raw) {
-        emulated_bytes(raw).add(start.to_u64()).fill(0, (end - start).to_u64())
+        q.emulated_bytes(raw).add(start.to_u64()).fill(0, (end - start).to_u64())
         return
     }
     let g = q.common.calls()
@@ -50,13 +54,13 @@ priv fn Queue.copy_buffer(q: Queue, w: Walk, src: u64, dst: u64, c: Command) nee
     let read = bgpu_gl.COPY_READ_BUFFER
     let write = bgpu_gl.COPY_WRITE_BUFFER
     if is_emulated(src) && is_emulated(dst) {
-        emulated_bytes(dst).add(to).copy_from(emulated_bytes(src).add(from_), size)
+        q.emulated_bytes(dst).add(to).copy_from(q.emulated_bytes(src).add(from_), size)
     } else if is_emulated(dst) {
         g.bind_buffer(read, src.to_u32())
-        q.common.get_buffer_sub_data(read, from_, emulated_bytes(dst).add(to), size)
+        q.common.get_buffer_sub_data(read, from_, q.emulated_bytes(dst).add(to), size)
     } else if is_emulated(src) {
         g.bind_buffer(write, dst.to_u32())
-        g.buffer_sub_data(write, to.to_i64(), size.to_i64(), gl_ptr(emulated_bytes(src).add(from_)))
+        g.buffer_sub_data(write, to.to_i64(), size.to_i64(), gl_ptr(q.emulated_bytes(src).add(from_)))
     } else {
         g.bind_buffer(read, src.to_u32())
         g.bind_buffer(write, dst.to_u32())
@@ -99,7 +103,7 @@ priv fn Queue.copy_texture(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gp
 
 /// Where the data of a copy is: binds the buffer and gives the offset, or gives an address of the CPU's.
 priv fn Queue.bind_source(q: Queue, target: u32, raw: u64, offset: u32) -> bgpu_gl.Ptr needs { bgpu_hal.Gpu } {
-    if is_emulated(raw) { return gl_ptr(emulated_bytes(raw).add(offset.to_u64())) }
+    if is_emulated(raw) { return gl_ptr(q.emulated_bytes(raw).add(offset.to_u64())) }
     q.common.gl.bind_buffer(target, raw.to_u32())
     offset_ptr(offset)
 }
@@ -198,7 +202,7 @@ priv fn Queue.copy_queries(q: Queue, names: [u32], raw: u64, offset: u32) needs 
     } else {
         let results = q.wait_for_queries(names)
         if is_emulated(raw) {
-            let _ = System.put_words(emulated_bytes(raw).add(offset.to_u64()), results, bytes)
+            let _ = System.put_words(q.emulated_bytes(raw).add(offset.to_u64()), results, bytes)
             c.gl.delete_buffer(between)
             return
         }

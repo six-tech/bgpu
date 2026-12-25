@@ -14,12 +14,13 @@ linear struct Queue {
     /// `ZERO_BUFFER_SIZE` zeros.
     zero_buffer: u32
     clear_program: Option<ClearProgram>
+    maps: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<MapState>>>
     fences: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>>
     recorded: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>>
 }
 
 fn Queue.close(move q: Queue) needs { bgpu_hal.Gpu } {
-    let Queue { common: c, draw_fbo, copy_fbo, zero_buffer, clear_program, fences, recorded, .. } = move q
+    let Queue { common: c, draw_fbo, copy_fbo, zero_buffer, clear_program, maps, fences, recorded, .. } = move q
     {
         c.context.lock()
         defer c.context.unlock()
@@ -28,6 +29,7 @@ fn Queue.close(move q: Queue) needs { bgpu_hal.Gpu } {
         c.gl.delete_buffer(zero_buffer)
         if clear_program is .Some(p) { c.gl.delete_program(p.program) }
     }
+    std.sync.Shared.release_mutex(move maps)
     std.sync.Shared.release_mutex(move fences)
     std.sync.Shared.release_mutex(move recorded)
 }

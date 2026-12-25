@@ -5,6 +5,8 @@ fn interop(mut t: Tests) needs { Test } {
     if t.picks("adapter::dx12_adapter_luid_filter", only_on(Params {}, DX12)) { pick_by_luid(t.c()) }
     if t.picks("dx12_device_from_raw::dx12_device_from_raw", only_on(Params {}, DX12)) { device_from_native(t.c()) }
     if t.picks("d3d11_interop::dx12_d3d11_shared_texture_and_fence", only_on(Params {}, DX12)) { dx12_d3d11_shared_texture_and_fence(t.c()) }
+    if t.picks("metal_iosurface::metal_iosurface_render_readback", only_on(Params {}, METAL)) { metal_iosurface_render_readback(t.c()) }
+    if t.picks("metal_iosurface::metal_layer_surface_and_try_backend", only_on(Params {}, METAL)) { metal_layer_surface_and_try_backend(t.c()) }
     // Only this back end has memory apart for what does not last.
     if t.picks("transient_memory::transient_buffers_release_memory_blocks", only_on(Params {}, VULKAN)) { release_transient_blocks(t.c()) }
     // The native commands leave the texture in another state than they found it in.

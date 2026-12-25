@@ -10,7 +10,7 @@ namespace bgpu_gpu_tests
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let args = std.os.args()
-    provide { std.Unsafe } { provide { bgpu.Gpu, D3d11, LogToStderr, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, D3d11, IoSurfaceFfi, LogToStderr, std.tasks.PoolTasks } {
         let command = if args.is_empty() { "" } else { args[0].clone() }
         match command {
             "one" => if args.len() == 4 && run_here(args[1], number(args[2]).to_u32(), number(args[3])) { 0 } else { 1 },
