@@ -1,0 +1,636 @@
+/// Dual-tier streaming VBO / IBO / UBO ring buffer for OpenGL ES and desktop OpenGL.
+///
+/// Avoids per-frame `bgpu-core` staging buffer create/map/copy/destroy churn (`glGenBuffers` +
+/// `glCopyBufferSubData` + `glDeleteBuffers`) and eliminates `BUFFER_EMULATED` CPU-malloc
+/// fallbacks for streaming vertex/index/uniform rings on drivers without `GL_EXT_buffer_storage`:
+///
+/// - **Tier A (`StreamTier.PersistentMapped`):** When `PrivateCapabilities.BUFFER_ALLOCATION`
+///   (`GL_EXT_buffer_storage` / `GL_ARB_buffer_storage`) is available (and fences are enabled),
+///   allocates ONE immutable 3-slot GL buffer (`slot_bytes * 3`), maps it ONCE with
+///   `GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT` (`| GL_MAP_COHERENT_BIT` when `prefer_coherent`,
+///   otherwise `| GL_MAP_FLUSH_EXPLICIT_BIT`), and guards each slot with a per-slot `GLsync`
+///   (`glFenceSync` after submit, `glClientWaitSync(..., 0)` non-blocking poll before reuse with a
+///   bounded 16 ms fallback wait).
+/// - **Tier B (`StreamTier.OrphanDoubleBuffer`):** When `BUFFER_ALLOCATION == 0` (or forced via
+///   `force_tier_b`, or if persistent mapping returns null), allocates TWO real `GL_STREAM_DRAW`
+///   buffers (`buffers[0..2]`). Each frame ping-pongs slots, issues a `glBufferData(target, cap,
+///   NULL, GL_STREAM_DRAW)` orphan hint to avoid Mali/PowerVR TBDR pipeline stalls, uploads with
+///   `glBufferSubData`, and balances `glBindBuffer(target, 0)`.
+namespace bgpu_hal.gles
+
+/// Number of triple-buffered slots in Tier A persistent mapped rings (Mali/PowerVR TBDR safe).
+pub const STREAM_RING_TIER_A_SLOTS: u32 = 3
+/// Number of double-buffered orphan-hinted GL buffers in Tier B fallback rings.
+pub const STREAM_RING_TIER_B_SLOTS: u32 = 2
+/// Default bounded fence wait (16 ms) when a Tier A `0 ns` `glClientWaitSync` poll times out.
+pub const STREAM_RING_DEFAULT_WAIT_NS: u64 = 16_000_000
+
+priv const STREAM_RING_MAX_BUFFER_BYTES: u64 = 0x7FFF_FFFF
+
+/// Active streaming upload tier of a `StreamRing`.
+@derive(Copy, Eq, Show) pub enum StreamTier {
+    /// Tier A: single immutable `glBufferStorage` 3-slot persistent mapped ring + `glFenceSync`.
+    PersistentMapped
+    /// Tier B: double-buffered `GL_STREAM_DRAW` ring with `glBufferData(NULL)` orphan hint + `glBufferSubData`.
+    OrphanDoubleBuffer
+}
+
+/// GL buffer role served by a `StreamRing`.
+@derive(Copy, Eq, Show) pub enum StreamRingKind {
+    /// Vertex buffer (`GL_ARRAY_BUFFER`).
+    Vertex
+    /// Index buffer (`GL_ELEMENT_ARRAY_BUFFER`, sets `BUFFER_IS_INDEX` on `bgpu_hal.Buffer`).
+    Index
+    /// Uniform buffer (`GL_UNIFORM_BUFFER`).
+    Uniform
+}
+
+/// GL binding target for `k`.
+pub fn StreamRingKind.gl_target(k: StreamRingKind) -> u32 {
+    match k {
+        .Vertex => bgpu_gl.ARRAY_BUFFER,
+        .Index => bgpu_gl.ELEMENT_ARRAY_BUFFER,
+        .Uniform => bgpu_gl.UNIFORM_BUFFER,
+    }
+}
+
+/// `bgpu_types.BufferUsages` bits for wrapping a ring's buffer via `bgpu.Device.create_buffer_from_hal`.
+pub fn StreamRingKind.buffer_usages(k: StreamRingKind) -> u64 {
+    let base = match k {
+        .Vertex => bgpu_types.BufferUsages.VERTEX,
+        .Index => bgpu_types.BufferUsages.INDEX,
+        .Uniform => bgpu_types.BufferUsages.UNIFORM,
+    }
+    base | bgpu_types.BufferUsages.COPY_DST
+}
+
+/// `bgpu_types.BufferUses` bits for HAL buffer adoption.
+pub fn StreamRingKind.buffer_uses(k: StreamRingKind) -> u16 {
+    let base = match k {
+        .Vertex => bgpu_types.BufferUses.VERTEX,
+        .Index => bgpu_types.BufferUses.INDEX,
+        .Uniform => bgpu_types.BufferUses.UNIFORM,
+    }
+    base | bgpu_types.BufferUses.COPY_DST
+}
+
+/// Configuration for `StreamRing.create`.
+@derive(Copy, Eq) pub struct StreamRingDescriptor {
+    /// Buffer role (`Vertex`, `Index`, or `Uniform`).
+    pub kind: StreamRingKind = .Vertex
+    /// Minimum capacity of ONE per-frame slot in bytes (must be > 0). Rounded up to `slot_alignment`.
+    pub slot_bytes: u64
+    /// Alignment of each slot in bytes (defaults to 256 to satisfy UBO/VBO/IBO alignment rules).
+    pub slot_alignment: u64 = 256
+    /// Request `GL_MAP_COHERENT_BIT` on Tier A (`false` uses `GL_MAP_FLUSH_EXPLICIT_BIT` + explicit flush).
+    pub prefer_coherent: bool = true
+    /// Force Tier B (`OrphanDoubleBuffer`) even when `BUFFER_ALLOCATION` is available.
+    pub force_tier_b: bool = false
+    /// Bounded wait timeout (ns) if the `0 ns` `glClientWaitSync` poll returns `TIMEOUT_EXPIRED`.
+    pub fence_wait_ns: u64 = STREAM_RING_DEFAULT_WAIT_NS
+}
+
+/// Cumulative counters for telemetry, benchmarks, and unit tests.
+@derive(Copy, Eq) pub struct StreamRingStats {
+    pub writes: u64 = 0
+    pub bytes_written: u64 = 0
+    pub fence_creates: u64 = 0
+    pub fence_polls: u64 = 0
+    pub fence_waits: u64 = 0
+    pub fence_timeouts: u64 = 0
+    pub flushes: u64 = 0
+    pub orphan_calls: u64 = 0
+    pub sub_data_calls: u64 = 0
+    pub tier_a_downgrades: u64 = 0
+}
+
+/// Slice returned by `StreamRing.write`, ready to bind to a render pass.
+///
+/// Select the `bgpu.Buffer` at `buffer_index` (`0` for Tier A; `0` or `1` for Tier B), bind the
+/// byte range `offset .. offset + size`, and after submitting draws call `StreamRing.fence_slot(d, slice.slot)`.
+@derive(Copy, Eq) pub struct StreamSlice {
+    /// Ring slot written (`0..3` on Tier A, `0..2` on Tier B). Pass to `StreamRing.fence_slot`.
+    pub slot: u32 = 0
+    /// Backing GL buffer index (`0` on Tier A, `0` or `1` on Tier B).
+    pub buffer_index: u32 = 0
+    /// Raw GL buffer name (`!= 0`; never CPU-emulated).
+    pub gl_name: u32 = 0
+    /// Borrowed `bgpu_hal.Buffer` handle for direct HAL use (`is_emulated == false`).
+    pub hal_buffer: bgpu_hal.Buffer = bgpu_hal.Buffer {}
+    /// Byte offset inside the backing buffer (`slot * slot_bytes` on Tier A, `0` on Tier B).
+    pub offset: u64 = 0
+    /// Number of bytes uploaded (`data.len()`).
+    pub size: u64 = 0
+    /// Tier that serviced this write.
+    pub tier: StreamTier = .OrphanDoubleBuffer
+}
+
+/// Dual-tier GLES streaming ring buffer (`Copy` value; zero heap allocations on write/fence/destroy).
+///
+/// Destroy once via `StreamRing.destroy(mut ring, hal_dev)` after all GPU work referencing it completes.
+@derive(Copy) pub struct StreamRing {
+    pub tier: StreamTier = .OrphanDoubleBuffer
+    pub kind: StreamRingKind = .Vertex
+    pub target: u32 = bgpu_gl.ARRAY_BUFFER
+    /// Aligned capacity of one slot, in bytes.
+    pub slot_bytes: u64 = 0
+    /// Byte size of each backing GL buffer (`slot_bytes * 3` on Tier A, `slot_bytes` on Tier B).
+    pub buffer_bytes: u64 = 0
+    /// Number of ring slots (`3` on Tier A, `2` on Tier B).
+    pub slot_count: u32 = 0
+    /// Number of distinct GL buffers (`1` on Tier A, `2` on Tier B).
+    pub buffer_count: u32 = 0
+    /// Whether Tier A was mapped with `GL_MAP_COHERENT_BIT`.
+    pub is_coherent: bool = false
+    /// Bounded wait timeout (ns) if `glClientWaitSync(0)` returns `TIMEOUT_EXPIRED`.
+    pub fence_wait_ns: u64 = STREAM_RING_DEFAULT_WAIT_NS
+    /// Monotonic write counter (`slot = frame_index % slot_count`).
+    pub frame_index: u64 = 0
+    /// GL buffer names (`[buf, 0, 0]` on Tier A; `[buf0, buf1, 0]` on Tier B).
+    pub buffers: [u32; 3] = [0, 0, 0]
+    /// Persistent mapped CPU base pointer (non-null only on Tier A).
+    pub mapped_ptr: bgpu_vk.Ptr = bgpu_vk.Ptr {}
+    /// Per-slot GL fence sync objects (Tier A only).
+    pub slot_fences: [bgpu_gl.Sync; 3] = [bgpu_gl.Sync {}, bgpu_gl.Sync {}, bgpu_gl.Sync {}]
+    /// Cumulative telemetry counters.
+    pub stats: StreamRingStats = StreamRingStats {}
+}
+
+// ---------------------------------------------------------------- internal GL command dispatch
+
+/// Low-level GL buffer/sync operation executed by `StreamRing` and `flush_mapped_ranges_with`.
+@derive(Copy, Eq, Show) priv enum StreamGlCmd {
+    NewBuffer
+    DeleteBuffer { name: u32 }
+    BindBuffer { target: u32, name: u32 }
+    BufferStorage { target: u32, size: i64, flags: u32 }
+    BufferDataNull { target: u32, size: i64, usage: u32 }
+    BufferSubData { target: u32, offset: i64 }
+    MapBufferRange { target: u32, offset: i64, length: i64, access: u32 }
+    FlushMappedRange { target: u32, offset: i64, length: i64 }
+    UnmapBuffer { target: u32 }
+    WriteMapped { base: u64, offset: u64 }
+    FenceSync
+    ClientWaitSync { sync: u64, flags: u32, timeout_ns: u64 }
+    DeleteSync { sync: u64 }
+}
+
+/// Live GL executor for `StreamGlCmd`.
+@inline priv fn exec_live_stream_gl(gl: bgpu_gl.Gl, cmd: StreamGlCmd, data: [u8]) -> u64 needs { bgpu_hal.Gpu } {
+    match cmd {
+        .NewBuffer => gl.new_buffer().to_u64(),
+        .DeleteBuffer { name } => { gl.delete_buffer(name); 0 },
+        .BindBuffer { target, name } => { gl.bind_buffer(target, name); 0 },
+        .BufferStorage { target, size, flags } => { gl.buffer_storage(target, size, bgpu_gl.Ptr {}, flags); 0 },
+        .BufferDataNull { target, size, usage } => { gl.buffer_data(target, size, bgpu_gl.Ptr {}, usage); 0 },
+        .BufferSubData { target, offset } => {
+            if !data.is_empty() {
+                gl.buffer_sub_data(target, offset, data.len().to_i64(), bgpu_gl.At.bytes(data))
+                bgpu_gl.keep(data)
+            }
+            0
+        }
+        .MapBufferRange { target, offset, length, access } => gl.map_buffer_range(target, offset, length, access).addr,
+        .FlushMappedRange { target, offset, length } => { gl.flush_mapped_buffer_range(target, offset, length); 0 },
+        .UnmapBuffer { target } => gl.unmap_buffer(target).to_u64(),
+        .WriteMapped { base, offset } => {
+            if !data.is_empty() { bgpu_vk.Ptr { addr: base }.add(offset).upload_u8(data) }
+            0
+        }
+        .FenceSync => gl.fence_sync(bgpu_gl.SYNC_GPU_COMMANDS_COMPLETE, 0).raw,
+        .ClientWaitSync { sync, flags, timeout_ns } => gl.client_wait_sync(bgpu_gl.Sync { raw: sync }, flags, timeout_ns).to_u64(),
+        .DeleteSync { sync } => { gl.delete_sync(bgpu_gl.Sync { raw: sync }); 0 },
+    }
+}
+
+// ---------------------------------------------------------------- pure capability / flag / math helpers
+
+/// Rounds `size` up to a multiple of `align` (clamped to >= 4 bytes to satisfy WebGPU/GLES copy alignment).
+priv fn align_slot_bytes(size: u64, alignment: u64) -> u64 fails { bgpu_hal.DeviceError } {
+    if size == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    let align = if alignment < 4 { 4u64 } else { alignment }
+    let rem = size % align
+    if rem == 0 { return size }
+    let pad = align - rem
+    if size > STREAM_RING_MAX_BUFFER_BYTES || pad > STREAM_RING_MAX_BUFFER_BYTES - size {
+        fail bgpu_hal.DeviceError.OutOfMemory
+    }
+    size + pad
+}
+
+/// Checks whether a GLES context has all entry points needed for Tier A persistent mapped rings.
+priv fn has_tier_a_entry_points(gl: bgpu_gl.Gl) -> bool {
+    gl.buffer_storage_fp != 0
+        && gl.map_buffer_range_fp != 0
+        && gl.unmap_buffer_fp != 0
+        && gl.fence_sync_fp != 0
+        && gl.client_wait_sync_fp != 0
+        && gl.delete_sync_fp != 0
+}
+
+/// Pure Tier A capability gate: requires `BUFFER_ALLOCATION` (`GL_EXT_buffer_storage` /
+/// `GL_ARB_buffer_storage`), no `EMULATE_BUFFER_MAP` workaround, normal fence behavior,
+/// non-null GL entry points, and `!force_tier_b`.
+priv fn can_use_tier_a(caps: u32, workarounds: u32, auto_finish: bool, has_gl_fns: bool, force_tier_b: bool) -> bool {
+    !force_tier_b
+        && !auto_finish
+        && has_gl_fns
+        && (caps & PrivateCapabilities.BUFFER_ALLOCATION) != 0
+        && (workarounds & Workarounds.EMULATE_BUFFER_MAP) == 0
+}
+
+/// `glBufferStorage` flags for Tier A persistent rings.
+priv fn tier_a_storage_flags(prefer_coherent: bool) -> u32 {
+    bgpu_gl.MAP_WRITE_BIT
+        | bgpu_gl.MAP_PERSISTENT_BIT
+        | if prefer_coherent { bgpu_gl.MAP_COHERENT_BIT } else { 0u32 }
+}
+
+/// `glMapBufferRange` access flags for Tier A persistent rings.
+priv fn tier_a_map_flags(prefer_coherent: bool) -> u32 {
+    bgpu_gl.MAP_WRITE_BIT
+        | bgpu_gl.MAP_PERSISTENT_BIT
+        | if prefer_coherent { bgpu_gl.MAP_COHERENT_BIT } else { bgpu_gl.MAP_FLUSH_EXPLICIT_BIT }
+}
+
+/// Builds a non-emulated borrowed `bgpu_hal.Buffer` handle for a `StreamRing` GL buffer name.
+priv fn stream_hal_buffer(name: u32, kind: StreamRingKind) -> bgpu_hal.Buffer {
+    if name == 0 { return bgpu_hal.Buffer {} }
+    let idx = if kind is .Index { BUFFER_IS_INDEX } else { 0u64 }
+    bgpu_hal.Buffer { raw: name.to_u64() | idx | BUFFER_BORROWED, memory: 0 }
+}
+
+/// Binds `target` to `name`, flushes every range relative to `map_offset`, and balances with `glBindBuffer(target, 0)`.
+///
+/// Shared by `Device.flush_mapped_ranges` and unit tests.
+priv fn flush_mapped_ranges_with(
+    target: u32,
+    name: u32,
+    map_offset: u64,
+    ranges: [bgpu_hal.MemoryRange],
+    exec: (StreamGlCmd, [u8]) -> u64,
+) {
+    if ranges.is_empty() { return }
+    let empty: [u8; 0] = []
+    let _ = exec(.BindBuffer { target, name }, empty)
+    for i in 0..ranges.len() {
+        let len = ranges[i].end - ranges[i].start
+        if len > 0 {
+            let _ = exec(.FlushMappedRange { target, offset: (ranges[i].start - map_offset).to_i64(), length: len.to_i64() }, empty)
+        }
+    }
+    let _ = exec(.BindBuffer { target, name: 0 }, empty)
+}
+
+// ---------------------------------------------------------------- core ring state machine
+
+/// Allocates a Tier B double-buffered `GL_STREAM_DRAW` ring (zero `BUFFER_EMULATED` CPU malloc).
+priv fn create_tier_b_core(
+    desc: StreamRingDescriptor,
+    slot_bytes: u64,
+    downgrades: u64,
+    exec: (StreamGlCmd, [u8]) -> u64,
+) -> StreamRing fails { bgpu_hal.DeviceError } {
+    let empty: [u8; 0] = []
+    let target = desc.kind.gl_target()
+    let b0 = exec(.NewBuffer, empty).to_u32()
+    if b0 == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+    let b1 = exec(.NewBuffer, empty).to_u32()
+    if b1 == 0 {
+        let _ = exec(.DeleteBuffer { name: b0 }, empty)
+        fail bgpu_hal.DeviceError.OutOfMemory
+    }
+    let _ = exec(.BindBuffer { target, name: b0 }, empty)
+    let _ = exec(.BufferDataNull { target, size: slot_bytes.to_i64(), usage: bgpu_gl.STREAM_DRAW }, empty)
+    let _ = exec(.BindBuffer { target, name: b1 }, empty)
+    let _ = exec(.BufferDataNull { target, size: slot_bytes.to_i64(), usage: bgpu_gl.STREAM_DRAW }, empty)
+    let _ = exec(.BindBuffer { target, name: 0 }, empty)
+    StreamRing {
+        tier: .OrphanDoubleBuffer,
+        kind: desc.kind,
+        target,
+        slot_bytes,
+        buffer_bytes: slot_bytes,
+        slot_count: STREAM_RING_TIER_B_SLOTS,
+        buffer_count: STREAM_RING_TIER_B_SLOTS,
+        is_coherent: false,
+        fence_wait_ns: desc.fence_wait_ns,
+        frame_index: 0,
+        buffers: [b0, b1, 0],
+        mapped_ptr: bgpu_vk.Ptr {},
+        slot_fences: [bgpu_gl.Sync {}, bgpu_gl.Sync {}, bgpu_gl.Sync {}],
+        stats: StreamRingStats { tier_a_downgrades: downgrades },
+    }
+}
+
+/// Creates a `StreamRing` via `exec` (caller holds the GL context lock).
+priv fn stream_ring_create_core(
+    caps: u32,
+    workarounds: u32,
+    auto_finish: bool,
+    has_gl_fns: bool,
+    desc: StreamRingDescriptor,
+    exec: (StreamGlCmd, [u8]) -> u64,
+) -> StreamRing fails { bgpu_hal.DeviceError } {
+    let empty: [u8; 0] = []
+    let slot_bytes = align_slot_bytes(desc.slot_bytes, desc.slot_alignment)?
+    if slot_bytes > STREAM_RING_MAX_BUFFER_BYTES { fail bgpu_hal.DeviceError.OutOfMemory }
+    let use_tier_a = can_use_tier_a(caps, workarounds, auto_finish, has_gl_fns, desc.force_tier_b)
+    if use_tier_a {
+        let total_bytes = slot_bytes * STREAM_RING_TIER_A_SLOTS.to_u64()
+        if total_bytes > STREAM_RING_MAX_BUFFER_BYTES { fail bgpu_hal.DeviceError.OutOfMemory }
+        let target = desc.kind.gl_target()
+        let name = exec(.NewBuffer, empty).to_u32()
+        if name == 0 { fail bgpu_hal.DeviceError.OutOfMemory }
+        let s_flags = tier_a_storage_flags(desc.prefer_coherent)
+        let m_flags = tier_a_map_flags(desc.prefer_coherent)
+        let _ = exec(.BindBuffer { target, name }, empty)
+        let _ = exec(.BufferStorage { target, size: total_bytes.to_i64(), flags: s_flags }, empty)
+        let mapped_addr = exec(.MapBufferRange { target, offset: 0, length: total_bytes.to_i64(), access: m_flags }, empty)
+        let _ = exec(.BindBuffer { target, name: 0 }, empty)
+        if mapped_addr != 0 {
+            return StreamRing {
+                tier: .PersistentMapped,
+                kind: desc.kind,
+                target,
+                slot_bytes,
+                buffer_bytes: total_bytes,
+                slot_count: STREAM_RING_TIER_A_SLOTS,
+                buffer_count: 1,
+                is_coherent: desc.prefer_coherent,
+                fence_wait_ns: desc.fence_wait_ns,
+                frame_index: 0,
+                buffers: [name, 0, 0],
+                mapped_ptr: bgpu_vk.Ptr { addr: mapped_addr },
+                slot_fences: [bgpu_gl.Sync {}, bgpu_gl.Sync {}, bgpu_gl.Sync {}],
+                stats: StreamRingStats {},
+            }
+        }
+        // Driver advertised `GL_EXT_buffer_storage` but refused persistent map: delete and downgrade cleanly to Tier B.
+        let _ = exec(.DeleteBuffer { name }, empty)
+        return create_tier_b_core(desc, slot_bytes, 1, exec)?
+    }
+    create_tier_b_core(desc, slot_bytes, 0, exec)?
+}
+
+/// Polls and clears the Tier A fence for `slot` (`glClientWaitSync(0)` first, then bounded wait).
+priv fn wait_and_clear_slot_fence(
+    mut r: StreamRing,
+    slot: u64,
+    exec: (StreamGlCmd, [u8]) -> u64,
+) {
+    let sync = r.slot_fences[slot]
+    if sync.raw == 0 { return }
+    let empty: [u8; 0] = []
+    r.stats.fence_polls += 1
+    let status = exec(.ClientWaitSync { sync: sync.raw, flags: bgpu_gl.SYNC_FLUSH_COMMANDS_BIT, timeout_ns: 0 }, empty).to_u32()
+    if status == bgpu_gl.TIMEOUT_EXPIRED && r.fence_wait_ns > 0 {
+        r.stats.fence_waits += 1
+        let waited = exec(.ClientWaitSync { sync: sync.raw, flags: bgpu_gl.SYNC_FLUSH_COMMANDS_BIT, timeout_ns: r.fence_wait_ns }, empty).to_u32()
+        if waited == bgpu_gl.TIMEOUT_EXPIRED { r.stats.fence_timeouts += 1 }
+    } else if status == bgpu_gl.TIMEOUT_EXPIRED {
+        r.stats.fence_timeouts += 1
+    }
+    let _ = exec(.DeleteSync { sync: sync.raw }, empty)
+    r.slot_fences[slot] = bgpu_gl.Sync {}
+}
+
+/// Uploads `data` into the next ring slot via `exec` (caller holds the GL context lock when GL calls are needed).
+priv fn stream_ring_write_core(
+    mut r: StreamRing,
+    data: [u8],
+    exec: (StreamGlCmd, [u8]) -> u64,
+) -> StreamSlice fails { bgpu_hal.DeviceError } {
+    if r.buffer_count == 0 || r.slot_count == 0 { fail bgpu_hal.DeviceError.Lost }
+    if data.len() > r.slot_bytes { fail bgpu_hal.DeviceError.OutOfMemory }
+    let empty: [u8; 0] = []
+    if r.tier is .PersistentMapped {
+        let slot = (r.frame_index % STREAM_RING_TIER_A_SLOTS.to_u64()).to_u32()
+        let slot_u64 = slot.to_u64()
+        let offset = slot_u64 * r.slot_bytes
+        wait_and_clear_slot_fence(mut r, slot_u64, exec)
+        if !data.is_empty() {
+            let _ = exec(.WriteMapped { base: r.mapped_ptr.addr, offset }, data)
+            if !r.is_coherent {
+                let _ = exec(.BindBuffer { target: r.target, name: r.buffers[0] }, empty)
+                let _ = exec(.FlushMappedRange { target: r.target, offset: offset.to_i64(), length: data.len().to_i64() }, empty)
+                let _ = exec(.BindBuffer { target: r.target, name: 0 }, empty)
+                r.stats.flushes += 1
+            }
+        }
+        r.frame_index += 1
+        r.stats.writes += 1
+        r.stats.bytes_written += data.len()
+        let gl_name = r.buffers[0]
+        return StreamSlice {
+            slot,
+            buffer_index: 0,
+            gl_name,
+            hal_buffer: stream_hal_buffer(gl_name, r.kind),
+            offset,
+            size: data.len(),
+            tier: .PersistentMapped,
+        }
+    }
+    // Tier B: double-buffered `GL_STREAM_DRAW` orphan hint + `glBufferSubData` + balanced unbind.
+    let slot = (r.frame_index & 1u64).to_u32()
+    let gl_name = r.buffers[slot.to_u64()]
+    let _ = exec(.BindBuffer { target: r.target, name: gl_name }, empty)
+    let _ = exec(.BufferDataNull { target: r.target, size: r.slot_bytes.to_i64(), usage: bgpu_gl.STREAM_DRAW }, empty)
+    r.stats.orphan_calls += 1
+    if !data.is_empty() {
+        let _ = exec(.BufferSubData { target: r.target, offset: 0 }, data)
+        r.stats.sub_data_calls += 1
+    }
+    let _ = exec(.BindBuffer { target: r.target, name: 0 }, empty)
+    r.frame_index += 1
+    r.stats.writes += 1
+    r.stats.bytes_written += data.len()
+    StreamSlice {
+        slot,
+        buffer_index: slot,
+        gl_name,
+        hal_buffer: stream_hal_buffer(gl_name, r.kind),
+        offset: 0,
+        size: data.len(),
+        tier: .OrphanDoubleBuffer,
+    }
+}
+
+/// Inserts a `GLsync` fence for `slot` on Tier A after draw submission (no-op on Tier B).
+priv fn stream_ring_fence_slot_core(
+    mut r: StreamRing,
+    slot: u32,
+    exec: (StreamGlCmd, [u8]) -> u64,
+) {
+    if !(r.tier is .PersistentMapped) || r.buffer_count == 0 || slot >= STREAM_RING_TIER_A_SLOTS { return }
+    let empty: [u8; 0] = []
+    let idx = slot.to_u64()
+    if r.slot_fences[idx].raw != 0 {
+        let _ = exec(.DeleteSync { sync: r.slot_fences[idx].raw }, empty)
+        r.slot_fences[idx] = bgpu_gl.Sync {}
+    }
+    let raw = exec(.FenceSync, empty)
+    if raw != 0 {
+        r.slot_fences[idx] = bgpu_gl.Sync { raw }
+        r.stats.fence_creates += 1
+    }
+}
+
+/// Releases all GL sync objects, unmaps persistent storage (Tier A), and deletes all GL buffers.
+priv fn stream_ring_destroy_core(
+    mut r: StreamRing,
+    exec: (StreamGlCmd, [u8]) -> u64,
+) {
+    if r.buffer_count == 0 { return }
+    let empty: [u8; 0] = []
+    for i in 0u64..3u64 {
+        if r.slot_fences[i].raw != 0 {
+            let _ = exec(.DeleteSync { sync: r.slot_fences[i].raw }, empty)
+            r.slot_fences[i] = bgpu_gl.Sync {}
+        }
+    }
+    if r.tier is .PersistentMapped {
+        let name = r.buffers[0]
+        if name != 0 {
+            if !r.mapped_ptr.is_null() {
+                let _ = exec(.BindBuffer { target: r.target, name }, empty)
+                let _ = exec(.UnmapBuffer { target: r.target }, empty)
+                let _ = exec(.BindBuffer { target: r.target, name: 0 }, empty)
+            }
+            let _ = exec(.DeleteBuffer { name }, empty)
+        }
+    } else {
+        for i in 0u64..r.buffer_count.to_u64() {
+            if r.buffers[i] != 0 { let _ = exec(.DeleteBuffer { name: r.buffers[i] }, empty) }
+        }
+    }
+    r.buffers = [0, 0, 0]
+    r.mapped_ptr = bgpu_vk.Ptr {}
+    r.buffer_count = 0
+    r.slot_count = 0
+}
+
+// ---------------------------------------------------------------- public API (for Wave 2 `tinto_platform_tizen` & HAL callers)
+
+/// Whether `d` is a GLES device that supports Tier A persistent mapped 3-slot streaming rings.
+pub fn has_persistent_stream_ring(d: bgpu_hal.Device) -> bool {
+    if d.gles.len() == 0 { return false }
+    let c = d.gles[0].base()
+    can_use_tier_a(c.caps, c.workarounds, c.options.fence_behavior.is_auto_finish(), has_tier_a_entry_points(c.gl), false)
+}
+
+/// Creates a dual-tier GLES streaming ring on `d` (Tier A when `BUFFER_ALLOCATION` is supported,
+/// otherwise Tier B double-buffered `GL_STREAM_DRAW` orphan + `glBufferSubData`).
+pub fn StreamRing.create(d: bgpu_hal.Device, desc: StreamRingDescriptor) -> StreamRing needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    if d.gles.len() == 0 { fail bgpu_hal.DeviceError.Lost }
+    let dev = d.gles[0]
+    let c = dev.base()
+    let ring = {
+        c.context.lock()
+        defer c.context.unlock()
+        stream_ring_create_core(
+            c.caps,
+            c.workarounds,
+            c.options.fence_behavior.is_auto_finish(),
+            has_tier_a_entry_points(c.gl),
+            desc,
+            |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_live_stream_gl(c.gl, cmd, bytes) },
+        )?
+    }
+    for _i in 0u32..ring.buffer_count { dev.count_one_more(false) }
+    ring
+}
+
+/// Returns whether this ring is initialized and has not been destroyed.
+pub fn StreamRing.is_alive(r: StreamRing) -> bool { r.buffer_count > 0 && r.slot_count > 0 }
+
+/// Returns whether `bytes` fits within a single slot of this ring.
+pub fn StreamRing.can_fit(r: StreamRing, bytes: u64) -> bool { r.is_alive() && bytes <= r.slot_bytes }
+
+/// Raw GL buffer object name at `buffer_index` (`0` for Tier A; `0` or `1` for Tier B), or `0`.
+pub fn StreamRing.gl_name(r: StreamRing, buffer_index: u32) -> u32 {
+    if buffer_index >= r.buffer_count { return 0 }
+    r.buffers[buffer_index.to_u64()]
+}
+
+/// Borrowed `bgpu_hal.Buffer` handle for `buffer_index` (`is_emulated == false`, does not adjust device counts).
+pub fn StreamRing.hal_buffer(r: StreamRing, buffer_index: u32) -> bgpu_hal.Buffer {
+    stream_hal_buffer(r.gl_name(buffer_index), r.kind)
+}
+
+/// Borrowed `bgpu_hal.Buffer` handle ready for `bgpu.Device.create_buffer_from_hal(raw, ring.buffer_descriptor(label))`.
+///
+/// Marks the buffer `BUFFER_BORROWED` so dropping the `bgpu.Buffer` never double-deletes the GL object,
+/// and increments the HAL device's buffer count to stay balanced when `bgpu.Device.destroy` runs.
+pub fn StreamRing.adopt_hal_buffer(r: StreamRing, d: bgpu_hal.Device, buffer_index: u32) -> Option<bgpu_hal.Buffer> {
+    if d.gles.len() == 0 || buffer_index >= r.buffer_count { return .None }
+    let name = r.gl_name(buffer_index)
+    if name == 0 { return .None }
+    let desc = bgpu_hal.BufferDescriptor {
+        label: .None,
+        size: r.buffer_bytes,
+        usage: r.kind.buffer_uses(),
+        memory_flags: 0,
+    }
+    .Some(d.gles[0].adopt_buffer(name, desc, false))
+}
+
+/// Convenience `bgpu_types.BufferDescriptor` matching `ring.adopt_hal_buffer` for `bgpu.Device.create_buffer_from_hal`.
+pub fn StreamRing.buffer_descriptor(r: StreamRing, label: str) -> bgpu_types.BufferDescriptor {
+    bgpu_types.BufferDescriptor {
+        label: label.clone(),
+        size: r.buffer_bytes,
+        usage: r.kind.buffer_usages(),
+        mapped_at_creation: false,
+    }
+}
+
+/// Uploads `data` into the next ring slot.
+///
+/// - On Tier A: polls/waits the slot's fence (if pending), copies `data` straight into persistent mapped
+///   memory at `slot * slot_bytes`, and flushes only if `!is_coherent` (with balanced `glBindBuffer(target, 0)`).
+/// - On Tier B: binds the next double-buffered `GL_STREAM_DRAW` buffer, issues `glBufferData(NULL)` orphan
+///   hint, uploads via `glBufferSubData`, and balances `glBindBuffer(target, 0)`.
+/// - Fails with `DeviceError.OutOfMemory` if `data.len() > r.slot_bytes` so callers can recreate a larger ring.
+pub fn StreamRing.write(mut r: StreamRing, d: bgpu_hal.Device, data: [u8]) -> StreamSlice needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
+    if d.gles.len() == 0 || !r.is_alive() { fail bgpu_hal.DeviceError.Lost }
+    if data.len() > r.slot_bytes { fail bgpu_hal.DeviceError.OutOfMemory }
+    let c = d.gles[0].base()
+    // Fast path: coherent Tier A write with no pending fence on this slot requires zero GL context lock!
+    if r.tier is .PersistentMapped {
+        let slot = (r.frame_index % STREAM_RING_TIER_A_SLOTS.to_u64()).to_u32()
+        let needs_gl = r.slot_fences[slot.to_u64()].raw != 0 || (!r.is_coherent && !data.is_empty())
+        if !needs_gl {
+            return stream_ring_write_core(mut r, data, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_live_stream_gl(c.gl, cmd, bytes) })?
+        }
+    }
+    c.context.lock()
+    defer c.context.unlock()
+    stream_ring_write_core(mut r, data, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_live_stream_gl(c.gl, cmd, bytes) })?
+}
+
+/// Places a `GLsync` fence on `slot` after GPU draw commands referencing `slot` have been submitted.
+///
+/// No-op on Tier B (`OrphanDoubleBuffer`).
+pub fn StreamRing.fence_slot(mut r: StreamRing, d: bgpu_hal.Device, slot: u32) needs { bgpu_hal.Gpu } {
+    if !(r.tier is .PersistentMapped) || !r.is_alive() || d.gles.len() == 0 || slot >= STREAM_RING_TIER_A_SLOTS { return }
+    let c = d.gles[0].base()
+    c.context.lock()
+    defer c.context.unlock()
+    stream_ring_fence_slot_core(mut r, slot, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_live_stream_gl(c.gl, cmd, bytes) })
+}
+
+/// Unmaps persistent storage (Tier A), deletes all fences and GL buffers, and resets `r` cleanly.
+pub fn StreamRing.destroy(mut r: StreamRing, d: bgpu_hal.Device) needs { bgpu_hal.Gpu } {
+    if !r.is_alive() || d.gles.len() == 0 { return }
+    let owned = r.buffer_count
+    let dev = d.gles[0]
+    let c = dev.base()
+    {
+        c.context.lock()
+        defer c.context.unlock()
+        stream_ring_destroy_core(mut r, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_live_stream_gl(c.gl, cmd, bytes) })
+    }
+    for _i in 0u32..owned { dev.count_one_less(false) }
+}

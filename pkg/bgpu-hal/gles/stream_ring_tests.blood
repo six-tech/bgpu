@@ -1,0 +1,591 @@
+/// Deterministic unit tests for `bgpu_hal.gles.StreamRing` (Tier A persistent mapped 3-slot ring,
+/// Tier B double-buffered `GL_STREAM_DRAW` orphan + `glBufferSubData` fallback, and balanced
+/// `glBindBuffer(target, 0)` in `flush_mapped_ranges`).
+namespace bgpu_hal.gles
+
+priv struct FakeBufferObj {
+    name: u32 = 0
+    alive: bool = false
+    mapped: bool = false
+    mapped_addr: u64 = 0
+    storage_flags: u32 = 0
+    usage: u32 = 0
+    size: u64 = 0
+    orphan_count: u64 = 0
+    sub_data_count: u64 = 0
+    bytes: Vec<u8> = []
+}
+
+priv struct FakeGlState {
+    next_buffer: u32 = 100
+    next_sync: u64 = 500
+    bound_array: u32 = 0
+    bound_element: u32 = 0
+    bound_uniform: u32 = 0
+    fail_map: bool = false
+    /// Scripted result for `glClientWaitSync(..., timeout == 0)` (`ALREADY_SIGNALED` or `TIMEOUT_EXPIRED`).
+    poll_result: u32 = bgpu_gl.ALREADY_SIGNALED
+    /// Scripted result for `glClientWaitSync(..., timeout > 0)` (`CONDITION_SATISFIED` or `TIMEOUT_EXPIRED`).
+    wait_result: u32 = bgpu_gl.CONDITION_SATISFIED
+    live_syncs: Vec<u64> = []
+    buffers: Vec<FakeBufferObj> = []
+    ops: Vec<StreamGlCmd> = []
+}
+
+priv fn FakeGlState.bound_for(s: FakeGlState, target: u32) -> u32 {
+    if target == bgpu_gl.ARRAY_BUFFER { return s.bound_array }
+    if target == bgpu_gl.ELEMENT_ARRAY_BUFFER { return s.bound_element }
+    if target == bgpu_gl.UNIFORM_BUFFER { return s.bound_uniform }
+    0
+}
+
+priv fn FakeGlState.set_bound(mut s: FakeGlState, target: u32, name: u32) {
+    if target == bgpu_gl.ARRAY_BUFFER {
+        s.bound_array = name
+    } else if target == bgpu_gl.ELEMENT_ARRAY_BUFFER {
+        s.bound_element = name
+    } else if target == bgpu_gl.UNIFORM_BUFFER {
+        s.bound_uniform = name
+    }
+}
+
+priv fn FakeGlState.all_unbound(s: FakeGlState) -> bool {
+    s.bound_array == 0 && s.bound_element == 0 && s.bound_uniform == 0
+}
+
+priv fn FakeGlState.find_buffer(s: FakeGlState, name: u32) -> Option<u64> {
+    for i in 0u64..s.buffers.len() {
+        if s.buffers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn FakeGlState.find_mapped(s: FakeGlState, addr: u64) -> Option<u64> {
+    for i in 0u64..s.buffers.len() {
+        if s.buffers[i].alive && s.buffers[i].mapped && s.buffers[i].mapped_addr == addr { return .Some(i) }
+    }
+    .None
+}
+
+priv fn FakeGlState.alive_buffer_count(s: FakeGlState) -> u64 {
+    let n = 0u64
+    for i in 0u64..s.buffers.len() {
+        if s.buffers[i].alive { n += 1 }
+    }
+    n
+}
+
+priv fn FakeGlState.read_bytes(s: FakeGlState, name: u32, offset: u64, len: u64) -> Vec<u8> {
+    let .Some(idx) = s.find_buffer(name) else { return [] }
+    s.buffers[idx].bytes.slice(offset, offset + len)
+}
+
+priv fn FakeGlState.count_ops(s: FakeGlState, pred: |StreamGlCmd| -> bool from { pred }) -> u64 {
+    let n = 0u64
+    for op in s.ops { if pred(op) { n += 1 } }
+    n
+}
+
+priv fn FakeGlState.exec(mut s: FakeGlState, cmd: StreamGlCmd, data: [u8]) -> u64 {
+    s.ops.push(cmd)
+    match cmd {
+        .NewBuffer => {
+            let name = s.next_buffer
+            s.next_buffer += 1
+            s.buffers.push(FakeBufferObj { name, alive: true })
+            name.to_u64()
+        }
+        .DeleteBuffer { name } => {
+            if s.find_buffer(name) is .Some(idx) {
+                s.buffers[idx].alive = false
+                s.buffers[idx].mapped = false
+            }
+            0
+        }
+        .BindBuffer { target, name } => {
+            s.set_bound(target, name)
+            0
+        }
+        .BufferStorage { target, size, flags } => {
+            let name = s.bound_for(target)
+            if s.find_buffer(name) is .Some(idx) {
+                s.buffers[idx].size = size.to_u64()
+                s.buffers[idx].storage_flags = flags
+                s.buffers[idx].bytes = Vec.filled(size.to_u64(), 0u8)
+            }
+            0
+        }
+        .BufferDataNull { target, size, usage } => {
+            let name = s.bound_for(target)
+            if s.find_buffer(name) is .Some(idx) {
+                s.buffers[idx].size = size.to_u64()
+                s.buffers[idx].usage = usage
+                s.buffers[idx].orphan_count += 1
+                s.buffers[idx].bytes = Vec.filled(size.to_u64(), 0u8)
+            }
+            0
+        }
+        .BufferSubData { target, offset } => {
+            let name = s.bound_for(target)
+            if s.find_buffer(name) is .Some(idx) {
+                s.buffers[idx].sub_data_count += 1
+                let off = offset.to_u64()
+                for i in 0u64..data.len() { s.buffers[idx].bytes[off + i] = data[i] }
+            }
+            0
+        }
+        .MapBufferRange { target, .. } => {
+            if s.fail_map { return 0 }
+            let name = s.bound_for(target)
+            if s.find_buffer(name) is .Some(idx) {
+                let addr = 0x1000_0000u64 + name.to_u64() * 0x10_0000u64
+                s.buffers[idx].mapped = true
+                s.buffers[idx].mapped_addr = addr
+                return addr
+            }
+            0
+        }
+        .FlushMappedRange { .. } => 0,
+        .UnmapBuffer { target } => {
+            let name = s.bound_for(target)
+            if s.find_buffer(name) is .Some(idx) { s.buffers[idx].mapped = false }
+            1
+        }
+        .WriteMapped { base, offset } => {
+            if s.find_mapped(base) is .Some(idx) {
+                for i in 0u64..data.len() { s.buffers[idx].bytes[offset + i] = data[i] }
+            }
+            0
+        }
+        .FenceSync => {
+            let raw = s.next_sync
+            s.next_sync += 1
+            s.live_syncs.push(raw)
+            raw
+        }
+        .ClientWaitSync { timeout_ns, .. } => {
+            let res = if timeout_ns == 0 { s.poll_result } else { s.wait_result }
+            res.to_u64()
+        }
+        .DeleteSync { sync } => {
+            s.live_syncs.retain(|v: u64| -> bool { v != sync })
+            0
+        }
+    }
+}
+
+priv fn exec_zero_alloc_gl(cmd: StreamGlCmd, _data: [u8]) -> u64 {
+    match cmd {
+        .NewBuffer => 7,
+        .MapBufferRange { .. } => 0x1000,
+        .UnmapBuffer { .. } => 1,
+        .FenceSync => 99,
+        .ClientWaitSync { .. } => bgpu_gl.ALREADY_SIGNALED.to_u64(),
+        _ => 0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_ring_writes(mut ring: StreamRing, payload: [u8]) -> u64 fails { bgpu_hal.DeviceError } {
+    let total = 0u64
+    for _frame in 0u64..12u64 {
+        let s = stream_ring_write_core(mut ring, payload, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_zero_alloc_gl(cmd, bytes) })?
+        total += s.size + s.offset
+        stream_ring_fence_slot_core(mut ring, s.slot, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_zero_alloc_gl(cmd, bytes) })
+    }
+    total
+}
+
+test "capability gate, slot alignment, and StreamRingKind metadata" {
+    assert align_slot_bytes(1, 256)? == 256
+    assert align_slot_bytes(256, 256)? == 256
+    assert align_slot_bytes(257, 256)? == 512
+    assert align_slot_bytes(12, 1)? == 12
+    assert align_slot_bytes(5, 1)? == 8
+    assert (try align_slot_bytes(0, 256)) is .Err(.OutOfMemory)
+    assert (try align_slot_bytes(0x7FFF_FFFF, 256)) is .Err(.OutOfMemory)
+
+    let ba = PrivateCapabilities.BUFFER_ALLOCATION
+    assert can_use_tier_a(ba, 0, false, true, false)
+    assert !can_use_tier_a(0, 0, false, true, false)
+    assert !can_use_tier_a(ba, Workarounds.EMULATE_BUFFER_MAP, false, true, false)
+    assert !can_use_tier_a(ba, 0, true, true, false)
+    assert !can_use_tier_a(ba, 0, false, false, false)
+    assert !can_use_tier_a(ba, 0, false, true, true)
+
+    let want_coherent = bgpu_gl.MAP_WRITE_BIT | bgpu_gl.MAP_PERSISTENT_BIT | bgpu_gl.MAP_COHERENT_BIT
+    assert tier_a_storage_flags(true) == want_coherent
+    assert tier_a_map_flags(true) == want_coherent
+    assert tier_a_storage_flags(false) == (bgpu_gl.MAP_WRITE_BIT | bgpu_gl.MAP_PERSISTENT_BIT)
+    assert tier_a_map_flags(false) == (bgpu_gl.MAP_WRITE_BIT | bgpu_gl.MAP_PERSISTENT_BIT | bgpu_gl.MAP_FLUSH_EXPLICIT_BIT)
+
+    assert StreamRingKind.Vertex.gl_target() == bgpu_gl.ARRAY_BUFFER
+    assert StreamRingKind.Index.gl_target() == bgpu_gl.ELEMENT_ARRAY_BUFFER
+    assert StreamRingKind.Uniform.gl_target() == bgpu_gl.UNIFORM_BUFFER
+    assert StreamRingKind.Vertex.buffer_usages() == (bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST)
+    assert StreamRingKind.Index.buffer_usages() == (bgpu_types.BufferUsages.INDEX | bgpu_types.BufferUsages.COPY_DST)
+    assert StreamRingKind.Uniform.buffer_usages() == (bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+}
+
+test "gles_stream_ring_tier_a_and_b: Tier A persistent mapped 3-slot ring and forced Tier B orphan double-buffer" {
+    // -------- Part 1: Tier A coherent 3-slot persistent mapped VBO ring --------
+    let fake_a = FakeGlState {}
+    let desc_a = StreamRingDescriptor { kind: .Vertex, slot_bytes: 200, slot_alignment: 256, prefer_coherent: true }
+    let ring_a = stream_ring_create_core(
+        PrivateCapabilities.BUFFER_ALLOCATION, 0, false, true, desc_a,
+        |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_a.exec(cmd, bytes) },
+    )?
+    assert ring_a.tier == .PersistentMapped
+    assert ring_a.slot_bytes == 256 && ring_a.buffer_bytes == 768
+    assert ring_a.slot_count == 3 && ring_a.buffer_count == 1 && ring_a.is_coherent
+    assert ring_a.gl_name(0) == 100 && ring_a.gl_name(1) == 0
+    let hbuf = ring_a.hal_buffer(0)
+    assert !is_emulated(hbuf.raw) && buffer_name(hbuf) == 100 && (hbuf.raw & BUFFER_BORROWED) != 0
+    assert raw_buffer(hbuf) == .Some(100)
+    let bd = ring_a.buffer_descriptor("tizen_quad_vbo")
+    assert bd.label == "tizen_quad_vbo" && bd.size == 768 && bd.usage == (bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST)
+    assert fake_a.all_unbound()
+
+    // Verify immutable storage & persistent coherent map flags.
+    let want_flags = bgpu_gl.MAP_WRITE_BIT | bgpu_gl.MAP_PERSISTENT_BIT | bgpu_gl.MAP_COHERENT_BIT
+    assert fake_a.count_ops(|op: StreamGlCmd| -> bool {
+        op == .BufferStorage { target: bgpu_gl.ARRAY_BUFFER, size: 768, flags: want_flags }
+    }) == 1
+    assert fake_a.count_ops(|op: StreamGlCmd| -> bool {
+        op == .MapBufferRange { target: bgpu_gl.ARRAY_BUFFER, offset: 0, length: 768, access: want_flags }
+    }) == 1
+
+    // Write 6 frames cycling slots 0 -> 1 -> 2 -> 0 -> 1 -> 2 with per-slot fences.
+    for frame in 0u64..6u64 {
+        let tag = (frame + 10u64).to_u8()
+        let payload: [u8; 4] = [tag, tag + 1, tag + 2, tag + 3]
+        let slice = stream_ring_write_core(mut ring_a, payload, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_a.exec(cmd, bytes) })?
+        let expected_slot = (frame % 3u64).to_u32()
+        assert slice.tier == .PersistentMapped
+        assert slice.slot == expected_slot && slice.buffer_index == 0 && slice.gl_name == 100
+        assert slice.offset == expected_slot.to_u64() * 256u64 && slice.size == 4
+        assert !is_emulated(slice.hal_buffer.raw)
+        assert fake_a.read_bytes(100, slice.offset, 4) == [tag, tag + 1, tag + 2, tag + 3]
+        stream_ring_fence_slot_core(mut ring_a, slice.slot, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_a.exec(cmd, bytes) })
+    }
+
+    // First 3 frames had no prior fence; frames 3..5 polled & deleted fences for slots 0..2 with timeout=0.
+    assert ring_a.stats.writes == 6 && ring_a.stats.bytes_written == 24
+    assert ring_a.stats.fence_creates == 6 && ring_a.stats.fence_polls == 3
+    assert ring_a.stats.fence_waits == 0 && ring_a.stats.fence_timeouts == 0
+    assert ring_a.stats.flushes == 0 && ring_a.stats.orphan_calls == 0 && ring_a.stats.sub_data_calls == 0
+    assert fake_a.count_ops(|op: StreamGlCmd| -> bool {
+        match op {
+            .ClientWaitSync { flags, timeout_ns, .. } => flags == bgpu_gl.SYNC_FLUSH_COMMANDS_BIT && timeout_ns == 0,
+            _ => false,
+        }
+    }) == 3
+
+    // Destroy cleans up all 3 remaining fences, unmaps persistently mapped buffer, and deletes GL buffer.
+    stream_ring_destroy_core(mut ring_a, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_a.exec(cmd, bytes) })
+    assert !ring_a.is_alive()
+    assert fake_a.all_unbound() && fake_a.live_syncs.is_empty() && fake_a.alive_buffer_count() == 0
+    assert fake_a.count_ops(|op: StreamGlCmd| -> bool { op == .UnmapBuffer { target: bgpu_gl.ARRAY_BUFFER } }) == 1
+    assert fake_a.count_ops(|op: StreamGlCmd| -> bool { op == .DeleteBuffer { name: 100 } }) == 1
+
+    // Idempotent second destroy.
+    stream_ring_destroy_core(mut ring_a, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_a.exec(cmd, bytes) })
+
+    // -------- Part 2: Tier B fallback (`BUFFER_ALLOCATION == 0` & forced `force_tier_b`) --------
+    for forced in [false, true] {
+        let fake_b = FakeGlState {}
+        let caps = if forced { PrivateCapabilities.BUFFER_ALLOCATION } else { 0u32 }
+        let desc_b = StreamRingDescriptor { kind: .Index, slot_bytes: 64, slot_alignment: 16, force_tier_b: forced }
+        let ring_b = stream_ring_create_core(
+            caps, 0, false, true, desc_b,
+            |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_b.exec(cmd, bytes) },
+        )?
+        assert ring_b.tier == .OrphanDoubleBuffer
+        assert ring_b.target == bgpu_gl.ELEMENT_ARRAY_BUFFER
+        assert ring_b.slot_bytes == 64 && ring_b.buffer_bytes == 64
+        assert ring_b.slot_count == 2 && ring_b.buffer_count == 2 && !ring_b.is_coherent
+        let b0 = ring_b.gl_name(0)
+        let b1 = ring_b.gl_name(1)
+        assert b0 == 100 && b1 == 101 && b0 != b1
+        // Zero BUFFER_EMULATED CPU malloc fallback; real GL index buffers with BUFFER_IS_INDEX!
+        let h0 = ring_b.hal_buffer(0)
+        let h1 = ring_b.hal_buffer(1)
+        assert !is_emulated(h0.raw) && !is_emulated(h1.raw)
+        assert buffer_target(h0.raw) == bgpu_gl.ELEMENT_ARRAY_BUFFER
+        assert buffer_target(h1.raw) == bgpu_gl.ELEMENT_ARRAY_BUFFER
+        assert raw_buffer(h0) == .Some(b0) && raw_buffer(h1) == .Some(b1)
+        assert fake_b.all_unbound()
+
+        // Both initial allocations use GL_STREAM_DRAW (never GL_DYNAMIC_DRAW).
+        assert fake_b.count_ops(|op: StreamGlCmd| -> bool {
+            op == .BufferDataNull { target: bgpu_gl.ELEMENT_ARRAY_BUFFER, size: 64, usage: bgpu_gl.STREAM_DRAW }
+        }) == 2
+        assert fake_b.count_ops(|op: StreamGlCmd| -> bool { op is .BufferStorage { .. } }) == 0
+        assert fake_b.count_ops(|op: StreamGlCmd| -> bool { op is .MapBufferRange { .. } }) == 0
+
+        // Ping-pong 5 frames across double-buffered slots 0 -> 1 -> 0 -> 1 -> 0.
+        for frame in 0u64..5u64 {
+            let v = (frame + 1u64).to_u8()
+            let payload: [u8; 6] = [v, 0, v + 1, 0, v + 2, 0]
+            let slice = stream_ring_write_core(mut ring_b, payload, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_b.exec(cmd, bytes) })?
+            let expected_slot = (frame & 1u64).to_u32()
+            let expected_name = if expected_slot == 0 { b0 } else { b1 }
+            assert slice.tier == .OrphanDoubleBuffer
+            assert slice.slot == expected_slot && slice.buffer_index == expected_slot
+            assert slice.gl_name == expected_name && slice.offset == 0 && slice.size == 6
+            assert !is_emulated(slice.hal_buffer.raw)
+            assert fake_b.read_bytes(expected_name, 0, 6) == [v, 0, v + 1, 0, v + 2, 0]
+            assert fake_b.all_unbound()
+            // `fence_slot` is a zero-GL-call no-op on Tier B.
+            stream_ring_fence_slot_core(mut ring_b, slice.slot, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_b.exec(cmd, bytes) })
+        }
+
+        assert ring_b.stats.writes == 5 && ring_b.stats.bytes_written == 30
+        assert ring_b.stats.orphan_calls == 5 && ring_b.stats.sub_data_calls == 5
+        assert ring_b.stats.fence_creates == 0 && ring_b.stats.fence_polls == 0
+        // 2 initial allocs + 5 per-frame orphan hints = 7 STREAM_DRAW BufferDataNull calls.
+        assert fake_b.count_ops(|op: StreamGlCmd| -> bool {
+            op == .BufferDataNull { target: bgpu_gl.ELEMENT_ARRAY_BUFFER, size: 64, usage: bgpu_gl.STREAM_DRAW }
+        }) == 7
+        assert fake_b.count_ops(|op: StreamGlCmd| -> bool { op is .FenceSync }) == 0
+
+        stream_ring_destroy_core(mut ring_b, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake_b.exec(cmd, bytes) })
+        assert !ring_b.is_alive() && fake_b.all_unbound() && fake_b.alive_buffer_count() == 0
+    }
+}
+
+test "Tier A non-coherent flushes with balanced unbind and handles 2-stage fence waits and timeouts" {
+    let fake = FakeGlState {
+        poll_result: bgpu_gl.TIMEOUT_EXPIRED,
+        wait_result: bgpu_gl.CONDITION_SATISFIED,
+    }
+    let desc = StreamRingDescriptor {
+        kind: .Uniform,
+        slot_bytes: 128,
+        slot_alignment: 256,
+        prefer_coherent: false,
+        fence_wait_ns: 16_000_000,
+    }
+    let ring = stream_ring_create_core(
+        PrivateCapabilities.BUFFER_ALLOCATION, 0, false, true, desc,
+        |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) },
+    )?
+    assert ring.tier == .PersistentMapped && !ring.is_coherent && ring.target == bgpu_gl.UNIFORM_BUFFER
+
+    // Fill all 3 slots and fence them.
+    let payload: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    for slot_i in 0u32..3u32 {
+        let s = stream_ring_write_core(mut ring, payload, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })?
+        assert s.slot == slot_i && s.offset == slot_i.to_u64() * 256u64 && fake.all_unbound()
+        stream_ring_fence_slot_core(mut ring, s.slot, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })
+    }
+    assert ring.stats.flushes == 3
+
+    // Frame 3 wraps to slot 0: poll (timeout=0) returns TIMEOUT_EXPIRED -> fallback 16 ms wait returns CONDITION_SATISFIED.
+    let s3 = stream_ring_write_core(mut ring, payload, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })?
+    assert s3.slot == 0 && s3.offset == 0 && fake.all_unbound()
+    assert ring.stats.fence_polls == 1 && ring.stats.fence_waits == 1 && ring.stats.fence_timeouts == 0
+    assert ring.stats.flushes == 4
+
+    // Verify flush op recorded exact offset and length on UNIFORM_BUFFER.
+    assert fake.count_ops(|op: StreamGlCmd| -> bool {
+        op == .FlushMappedRange { target: bgpu_gl.UNIFORM_BUFFER, offset: 512, length: 8 }
+    }) == 1
+
+    // Simulate bounded timeout on slot 1 reuse (`wait_result = TIMEOUT_EXPIRED`).
+    fake.wait_result = bgpu_gl.TIMEOUT_EXPIRED
+    let s4 = stream_ring_write_core(mut ring, payload, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })?
+    assert s4.slot == 1
+    assert ring.stats.fence_polls == 2 && ring.stats.fence_waits == 2 && ring.stats.fence_timeouts == 1
+
+    stream_ring_destroy_core(mut ring, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })
+    assert fake.live_syncs.is_empty() && fake.alive_buffer_count() == 0
+}
+
+test "Tier A automatically downgrades cleanly to Tier B when glMapBufferRange returns null" {
+    let fake = FakeGlState { fail_map: true }
+    let desc = StreamRingDescriptor { kind: .Vertex, slot_bytes: 512, slot_alignment: 256 }
+    let ring = stream_ring_create_core(
+        PrivateCapabilities.BUFFER_ALLOCATION, 0, false, true, desc,
+        |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) },
+    )?
+    assert ring.tier == .OrphanDoubleBuffer
+    assert ring.stats.tier_a_downgrades == 1
+    assert ring.buffer_count == 2 && ring.slot_count == 2
+    // Failed Tier A buffer (100) was deleted; only the two Tier B buffers (101, 102) remain alive.
+    assert ring.gl_name(0) == 101 && ring.gl_name(1) == 102
+    assert fake.count_ops(|op: StreamGlCmd| -> bool { op == .DeleteBuffer { name: 100 } }) == 1
+    assert fake.alive_buffer_count() == 2 && fake.all_unbound()
+
+    let slice = stream_ring_write_core(mut ring, [0xAA, 0xBB, 0xCC, 0xDD], |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })?
+    assert slice.tier == .OrphanDoubleBuffer && slice.gl_name == 101 && slice.size == 4
+    assert fake.read_bytes(101, 0, 4) == [0xAA, 0xBB, 0xCC, 0xDD]
+
+    stream_ring_destroy_core(mut ring, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })
+    assert fake.alive_buffer_count() == 0
+}
+
+test "flush_mapped_ranges_with balances glBindBuffer(target, 0) and skips empty ranges" {
+    let fake = FakeGlState {}
+    // Empty ranges: zero GL calls.
+    flush_mapped_ranges_with(bgpu_gl.ARRAY_BUFFER, 42, 64, [], |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })
+    assert fake.ops.is_empty() && fake.all_unbound()
+
+    // Multiple ranges relative to map_offset=64: bind(42), flush(0, 32), flush(64, 16), bind(0).
+    let ranges: [bgpu_hal.MemoryRange; 2] = [
+        bgpu_hal.MemoryRange { start: 64, end: 96 },
+        bgpu_hal.MemoryRange { start: 128, end: 144 },
+    ]
+    flush_mapped_ranges_with(bgpu_gl.ARRAY_BUFFER, 42, 64, ranges, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })
+    assert fake.all_unbound()
+    assert fake.ops.len() == 4
+    assert fake.ops[0] == .BindBuffer { target: bgpu_gl.ARRAY_BUFFER, name: 42 }
+    assert fake.ops[1] == .FlushMappedRange { target: bgpu_gl.ARRAY_BUFFER, offset: 0, length: 32 }
+    assert fake.ops[2] == .FlushMappedRange { target: bgpu_gl.ARRAY_BUFFER, offset: 64, length: 16 }
+    assert fake.ops[3] == .BindBuffer { target: bgpu_gl.ARRAY_BUFFER, name: 0 }
+}
+
+test "StreamRing validates oversized writes, zero-byte writes, and steady-state zero heap allocations" {
+    let fake = FakeGlState {}
+    let desc = StreamRingDescriptor { kind: .Vertex, slot_bytes: 16, slot_alignment: 16 }
+    let ring = stream_ring_create_core(
+        PrivateCapabilities.BUFFER_ALLOCATION, 0, false, true, desc,
+        |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) },
+    )?
+    assert ring.can_fit(16) && !ring.can_fit(17)
+
+    // Oversized write fails OutOfMemory without advancing frame_index.
+    let big: [u8; 20] = [0; 20]
+    assert (try stream_ring_write_core(mut ring, big, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })) is .Err(.OutOfMemory)
+    assert ring.frame_index == 0
+
+    // Zero-byte write succeeds cleanly on Tier A without flushing.
+    let empty: [u8; 0] = []
+    let z = stream_ring_write_core(mut ring, empty, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })?
+    assert z.size == 0 && z.slot == 0 && ring.stats.flushes == 0
+
+    // Destroyed ring rejects writes with Lost.
+    stream_ring_destroy_core(mut ring, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })
+    assert (try stream_ring_write_core(mut ring, [1, 2, 3, 4], |cmd: StreamGlCmd, bytes: [u8]| -> u64 { fake.exec(cmd, bytes) })) is .Err(.Lost)
+
+    // Steady-state zero-heap-allocation proof for BOTH Tier A and Tier B!
+    let payload: [u8; 64] = [0x5A; 64]
+    let ring_a = stream_ring_create_core(
+        PrivateCapabilities.BUFFER_ALLOCATION, 0, false, true,
+        StreamRingDescriptor { kind: .Vertex, slot_bytes: 256 },
+        |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_zero_alloc_gl(cmd, bytes) },
+    )?
+    assert run_zero_alloc_ring_writes(mut ring_a, payload)? == 12u64 * 64u64 + 4u64 * (0u64 + 256u64 + 512u64)
+    stream_ring_destroy_core(mut ring_a, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_zero_alloc_gl(cmd, bytes) })
+
+    let ring_b = stream_ring_create_core(
+        0, 0, false, true,
+        StreamRingDescriptor { kind: .Vertex, slot_bytes: 256 },
+        |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_zero_alloc_gl(cmd, bytes) },
+    )?
+    assert run_zero_alloc_ring_writes(mut ring_b, payload)? == 12u64 * 64u64
+    stream_ring_destroy_core(mut ring_b, |cmd: StreamGlCmd, bytes: [u8]| -> u64 { exec_zero_alloc_gl(cmd, bytes) })
+}
+
+priv layer QuietLog: std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { false }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {}
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+test "live headless EGL/GLES smoke: StreamRing Tier A/B, adopt_hal_buffer, and flush_mapped_ranges balance" {
+    if !(std.os.target() is std.os.Os.Linux) {
+        assert !(std.os.target() is std.os.Os.Linux)
+        return
+    }
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu, QuietLog, std.sys.SystemEnv } {
+        let require_live = std.sys.Env.var("BGPU_REQUIRE_LIVE_GLES") == .Some("1")
+        // Retain `bgpu_vk_at` for `bgpu_hal` backend dispatch tables when running GLES-only tests.
+        bgpu_vk.link_at()
+        let opts = bgpu_types.BackendOptions {}
+        let inst = try {
+            init_egl(bgpu_hal.InstanceDescriptor {
+                name: "stream-ring-smoke",
+                flags: 0,
+                memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds {},
+                backend_options: opts,
+            })?
+        } catch { bgpu_hal.InstanceError { .. } => { assert !require_live; return } }
+        defer bgpu_hal.Instance.close(move inst)
+
+        let adapters = inst.enumerate_adapters(.None)
+        if adapters.is_empty() { assert !require_live; return }
+        let open = adapters[0].adapter.open(bgpu_types.Features {}, adapters[0].capabilities.limits, .Performance, 0)?
+        let (dev, queue) = bgpu_hal.OpenDevice.into_parts(move open)
+        defer bgpu_hal.Device.close(move dev)
+        defer bgpu_hal.Queue.close(move queue)
+
+        // 1. Default tier (Tier A on Mesa with GL_EXT/ARB_buffer_storage, else Tier B).
+        let expect_tier_a = has_persistent_stream_ring(dev)
+        let ring = StreamRing.create(dev, StreamRingDescriptor { kind: .Vertex, slot_bytes: 256, prefer_coherent: true })?
+        assert ring.is_alive()
+        assert (ring.tier == .PersistentMapped) == expect_tier_a
+        let adopted = ring.adopt_hal_buffer(dev, 0)
+        assert adopted is .Some
+        if adopted is .Some(hb) {
+            assert !is_emulated(hb.raw)
+            dev.destroy_buffer(hb)
+        }
+        let payload: [u8; 64] = [0x3Cu8; 64]
+        for _frame in 0u64..6u64 {
+            let slice = ring.write(dev, payload)?
+            assert slice.size == 64 && slice.gl_name != 0 && !is_emulated(slice.hal_buffer.raw)
+            ring.fence_slot(dev, slice.slot)
+        }
+        let err_a = with_context(dev, |gl: bgpu_gl.Gl| -> u32 { gl.get_error() }) ?? 1u32
+        assert err_a == bgpu_gl.NO_ERROR
+        let bound_a = with_context(dev, |gl: bgpu_gl.Gl| -> i32 { gl.integer(bgpu_gl.ARRAY_BUFFER_BINDING) }) ?? -1
+        assert bound_a == 0
+        ring.destroy(dev)
+
+        // 2. Forced Tier B double-buffered GL_STREAM_DRAW orphan + glBufferSubData on index ring.
+        let ring_b = StreamRing.create(dev, StreamRingDescriptor { kind: .Index, slot_bytes: 128, slot_alignment: 16, force_tier_b: true })?
+        assert ring_b.tier == .OrphanDoubleBuffer && ring_b.buffer_count == 2
+        let idx_bytes: [u8; 12] = [0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 3, 0]
+        for frame in 0u64..5u64 {
+            let slice = ring_b.write(dev, idx_bytes)?
+            assert slice.tier == .OrphanDoubleBuffer && slice.offset == 0 && slice.size == 12
+            assert slice.slot == (frame & 1u64).to_u32() && !is_emulated(slice.hal_buffer.raw)
+            ring_b.fence_slot(dev, slice.slot)
+        }
+        assert ring_b.stats.orphan_calls == 5 && ring_b.stats.sub_data_calls == 5
+        let err_b = with_context(dev, |gl: bgpu_gl.Gl| -> u32 { gl.get_error() }) ?? 1u32
+        assert err_b == bgpu_gl.NO_ERROR
+        let bound_b = with_context(dev, |gl: bgpu_gl.Gl| -> i32 { gl.integer(bgpu_gl.ELEMENT_ARRAY_BUFFER_BINDING) }) ?? -1
+        assert bound_b == 0
+        ring_b.destroy(dev)
+
+        // 3. Non-coherent Tier A flush + Device.flush_mapped_ranges balanced glBindBuffer(target, 0).
+        if expect_tier_a {
+            let ring_nc = StreamRing.create(dev, StreamRingDescriptor { kind: .Uniform, slot_bytes: 256, prefer_coherent: false })?
+            assert ring_nc.tier == .PersistentMapped && !ring_nc.is_coherent
+            let s_nc = ring_nc.write(dev, payload)?
+            assert s_nc.size == 64 && ring_nc.stats.flushes == 1
+            let bound_u = with_context(dev, |gl: bgpu_gl.Gl| -> i32 { gl.integer(bgpu_gl.UNIFORM_BUFFER_BINDING) }) ?? -1
+            assert bound_u == 0
+            ring_nc.destroy(dev)
+
+            let (mbuf, _) = dev.create_buffer(bgpu_hal.BufferDescriptor {
+                label: .None,
+                size: 256,
+                usage: bgpu_types.BufferUses.MAP_WRITE | bgpu_types.BufferUses.COPY_SRC,
+                memory_flags: 0,
+            })?
+            let _ = dev.map_buffer(mbuf, bgpu_hal.MemoryRange { start: 0, end: 256 })?
+            dev.flush_mapped_ranges(mbuf, [bgpu_hal.MemoryRange { start: 0, end: 64 }])
+            let bound_after_flush = with_context(dev, |gl: bgpu_gl.Gl| -> i32 { gl.integer(bgpu_gl.ARRAY_BUFFER_BINDING) }) ?? -1
+            assert bound_after_flush == 0
+            dev.unmap_buffer(mbuf)
+            dev.destroy_buffer(mbuf)
+        }
+
+        // Verify all buffer counts are balanced back to 0.
+        assert dev.gles[0].count_memory().buffers == 0
+    } }
+}
