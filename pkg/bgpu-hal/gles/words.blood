@@ -56,7 +56,7 @@ const OP_END_QUERY: u32 = 13
 const OP_TIMESTAMP: u32 = 14
 /// first and end among the queries of the command buffer, buffer (2), offset
 const OP_COPY_QUERIES: u32 = 15
-/// [whether to use the framebuffer of the context]
+/// [bit 0 = default framebuffer, bit 1 = external framebuffer] attachment bitmask for the upcoming pass
 const OP_RESET_FRAMEBUFFER: u32 = 16
 /// [samples, kind of the texture] attachment and target, texture, level, first layer, layers, slice of a volume
 const OP_BIND_ATTACHMENT: u32 = 17
@@ -99,7 +99,7 @@ const OP_SET_ATTRIBUTE_BUFFER: u32 = 36
 const OP_UNSET_ATTRIBUTE: u32 = 37
 /// [index, whether it goes on by instances] buffer, offset, stride
 const OP_SET_VERTEX_BUFFER: u32 = 38
-/// program
+/// program, render pipeline vertex attribute mask, 1 if render pipeline else 0
 const OP_SET_PROGRAM: u32 = 39
 /// the fields of `PrimitiveState`
 const OP_SET_PRIMITIVE: u32 = 40

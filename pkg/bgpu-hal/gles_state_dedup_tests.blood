@@ -1,0 +1,452 @@
+/// Headless vertical-slice tests for `bgpu_hal.gles` `GlStateCache` and `CommandEncoder` dedup.
+namespace bgpu_hal.gles
+
+/// Builds a render pipeline word block with configurable program, blend, depth, cull, and attribute count.
+priv fn make_test_pipeline_words(program: u32, blends: bool, depth_test: bool, cull_face: u32, attrib_count: u32) -> Vec<u32> {
+    let w: Vec<u32> = Vec.filled(PIPELINE_WORDS, 0u32)
+    w[PROGRAM_NAME] = program
+    w[PROGRAM_FIRST_INSTANCE] = 0xFFFF_FFFF
+    w[PROGRAM_IMMEDIATES] = 0
+    for i in 0..MAX_TEXTURE_SLOTS { w[PROGRAM_SAMPLERS + i] = NO_SLOT }
+    // Bind texture unit 0 to sampler slot 0.
+    w[PROGRAM_SAMPLERS] = 0
+    w[PIPELINE_TOPOLOGY] = bgpu_gl.TRIANGLES
+    // PrimitiveState: front_face, cull_face, unclipped_depth, polygon_mode
+    w[PIPELINE_PRIMITIVE] = bgpu_gl.CCW
+    w[PIPELINE_PRIMITIVE + 1] = cull_face
+    w[PIPELINE_PRIMITIVE + 2] = 0
+    w[PIPELINE_PRIMITIVE + 3] = bgpu_gl.FILL
+    // Depth: enabled, compare func, write_enabled
+    w[PIPELINE_DEPTH] = word_of(depth_test)
+    w[PIPELINE_DEPTH + 1] = bgpu_gl.LESS
+    w[PIPELINE_DEPTH + 2] = word_of(depth_test)
+    // Counts: 1 color target, 1 vertex buffer, `attrib_count` attributes
+    w[PIPELINE_COUNTS] = 1
+    w[PIPELINE_COUNTS + 1] = 1
+    w[PIPELINE_COUNTS + 2] = attrib_count
+    // Color target 0 (mask RGBA = 0xF, index = 0)
+    w.append_copy([
+        bgpu_types.ColorWrites.ALL, word_of(blends),
+        bgpu_gl.FUNC_ADD, bgpu_gl.FUNC_ADD,
+        bgpu_gl.SRC_ALPHA, bgpu_gl.ONE_MINUS_SRC_ALPHA,
+        bgpu_gl.ONE, bgpu_gl.ONE_MINUS_SRC_ALPHA,
+    ])
+    // Vertex buffer 0: present=1, by_instance=0, stride=32
+    w.append_copy([1, 0, 32])
+    // Attributes 0..attrib_count on vertex buffer 0
+    for loc in 0..attrib_count { w.append_copy([loc, loc * 8, 0, 2, bgpu_gl.FLOAT, 0]) }
+    w
+}
+
+/// Builds a pipeline layout word block with group 0 mapping:
+/// item 0 -> UBO slot 0, item 1 -> SSBO slot 0, item 2 -> sampler slot 0, item 3 -> texture slot 0.
+priv fn make_test_layout_words() -> Vec<u32> {
+    let w: Vec<u32> = Vec.filled(bgpu_hal.MAX_BIND_GROUPS, NO_SLOT)
+    w[0] = bgpu_hal.MAX_BIND_GROUPS.to_u32()
+    w.append_copy([0, 0, 0, 0])
+    w
+}
+
+/// Builds a bind group word block matching `make_test_layout_words`:
+/// UBO (optionally dynamic), SSBO, sampler, and 2D texture.
+priv fn make_test_group_words(ubo_buf: u32, ubo_dynamic: bool, ssbo_buf: u32, sampler: u32, tex: u32) -> Vec<u32> {
+    let ubo_kind = ITEM_UNIFORM_BUFFER | if ubo_dynamic { ITEM_DYNAMIC } else { 0u32 }
+    let w: Vec<u32> = []
+    // Item 0: UBO (binding 0, name, offset=0, size=256)
+    w.append_copy([ubo_kind, 0, ubo_buf, 0, 256, 0, 0])
+    // Item 1: SSBO (binding 1, name, offset=0, size=1024)
+    w.append_copy([ITEM_STORAGE_BUFFER, 1, ssbo_buf, 0, 1024, 0, 0])
+    // Item 2: Sampler (binding 2, name)
+    w.append_copy([ITEM_SAMPLER, 2, sampler, 0, 0, 0, 0])
+    // Item 3: Texture2D (binding 3, name, target, aspects=COLOR, base=0, max=0)
+    w.append_copy([ITEM_TEXTURE, 3, tex, bgpu_gl.TEXTURE_2D, bgpu_hal.FormatAspects.COLOR.to_u32(), 0, 0])
+    w
+}
+
+priv fn make_color_view(tex_name: u32) -> bgpu_hal.TextureView {
+    let raw = TextureBits { name: tex_name, target: bgpu_gl.TEXTURE_2D, kind: KIND_TEXTURE, mip_levels: 1 }.pack()
+    bgpu_hal.TextureView {
+        raw, id: 1u64 << 32, texture_id: 1u64 << 32, format: bgpu_types.TextureFormat.Rgba8Unorm,
+        raw_format: bgpu_hal.FormatAspects.COLOR.to_i32(), base_mip_level: 0, layers: 1, dimension: .D2,
+    }
+}
+
+priv fn make_depth_stencil_view(tex_name: u32) -> bgpu_hal.TextureView {
+    let raw = TextureBits { name: tex_name, target: bgpu_gl.TEXTURE_2D, kind: KIND_TEXTURE, mip_levels: 1 }.pack()
+    let ds = bgpu_hal.FormatAspects.DEPTH | bgpu_hal.FormatAspects.STENCIL
+    bgpu_hal.TextureView {
+        raw, id: 1u64 << 32, texture_id: 1u64 << 32, format: bgpu_types.TextureFormat.Depth24PlusStencil8,
+        raw_format: ds.to_i32(), base_mip_level: 0, layers: 1, dimension: .D2,
+    }
+}
+
+priv fn record_ui_pass(
+    mut e: CommandEncoder,
+    color_tex: u32,
+    ds_tex: Option<u32>,
+    w: u32,
+    h: u32,
+    pipeline: bgpu_hal.RenderPipeline,
+    layout: bgpu_hal.PipelineLayout,
+    group: bgpu_hal.BindGroup,
+) needs { bgpu_hal.Gpu } {
+    let color = bgpu_hal.ColorAttachment {
+        target: bgpu_hal.Attachment { view: make_color_view(color_tex), usage: bgpu_types.TextureUses.COLOR_TARGET },
+        depth_slice: .None, resolve_target: .None,
+        ops: bgpu_hal.AttachmentOps.LOAD | bgpu_hal.AttachmentOps.STORE,
+        clear_value: bgpu_types.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+    }
+    let ds: Option<bgpu_hal.DepthStencilAttachment> = match ds_tex {
+        .Some(t) => .Some(bgpu_hal.DepthStencilAttachment {
+            target: bgpu_hal.Attachment { view: make_depth_stencil_view(t), usage: bgpu_types.TextureUses.DEPTH_WRITE },
+            depth_ops: bgpu_hal.AttachmentOps.LOAD | bgpu_hal.AttachmentOps.STORE,
+            stencil_ops: bgpu_hal.AttachmentOps.LOAD | bgpu_hal.AttachmentOps.STORE,
+            clear_depth: 1.0, clear_stencil: 0,
+        }),
+        .None => .None,
+    }
+    let colors: [Option<bgpu_hal.ColorAttachment>; 1] = [.Some(color)]
+    e.begin_render_pass(bgpu_hal.RenderPassDescriptor {
+        label: .None,
+        extent: bgpu_types.Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        sample_count: 1,
+        color_attachments: colors,
+        depth_stencil_attachment: ds,
+        multiview_mask: .None,
+        timestamp_writes: .None,
+        occlusion_query_set: .None,
+    })
+    e.set_render_pipeline(pipeline)
+    e.set_bind_group(layout, 0, group, [])
+    e.set_vertex_buffer(0, bgpu_hal.BufferBinding { buffer: bgpu_hal.Buffer { raw: 40 }, offset: 0, size: 1024 })
+    e.set_index_buffer(bgpu_hal.BufferBinding { buffer: bgpu_hal.Buffer { raw: 41 }, offset: 0, size: 256 }, .Uint16)
+    e.set_viewport(bgpu_hal.Rect<f32> { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }, 0.0, 1.0)
+    e.set_scissor_rect(bgpu_hal.Rect<u32> { x: 0, y: 0, w, h })
+    e.draw_indexed(0, 6, 0, 0, 1)
+    e.draw_indexed(0, 6, 0, 0, 1)
+    e.end_render_pass()
+}
+
+test "GlStateCache deduplicates every tracked GLES state category and invalidates cleanly" {
+    let c = GlStateCache.new()
+
+    // Program
+    assert c.want_program(10) && !c.want_program(10) && c.want_program(11)
+    assert c.stats.program_calls == 2 && c.stats.program_skipped == 1
+
+    // Framebuffer (draw, read, and combined FRAMEBUFFER)
+    assert c.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, 5)
+    assert !c.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, 5)
+    assert c.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, 5)
+    assert !c.want_framebuffer(bgpu_gl.FRAMEBUFFER, 5)
+    assert c.want_framebuffer(bgpu_gl.FRAMEBUFFER, 7)
+    assert !c.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, 7)
+    assert !c.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, 7)
+    assert c.stats.fbo_calls == 3 && c.stats.fbo_skipped == 4
+
+    // VAO + VAO switch invalidation of VAO-owned state
+    assert c.want_vao(1) && !c.want_vao(1)
+    assert c.want_element_buffer(99) && !c.want_element_buffer(99)
+    assert c.want_attrib_enabled(0, true) && !c.want_attrib_enabled(0, true)
+    assert c.want_vertex_buffer(0, 40, 0, 16) && !c.want_vertex_buffer(0, 40, 0, 16)
+    assert c.want_vao(2)
+    // After switching VAO, VAO-owned state must re-emit.
+    assert c.want_element_buffer(99)
+    assert c.want_attrib_enabled(0, true)
+    assert c.want_vertex_buffer(0, 40, 0, 16)
+    assert c.stats.vao_calls == 2 && c.stats.vao_skipped == 1
+
+    // Array buffer + UBO/SSBO ranges
+    assert c.want_array_buffer(20) && !c.want_array_buffer(20) && c.want_array_buffer(21)
+    assert c.want_buffer_range(bgpu_gl.UNIFORM_BUFFER, 0, 100, 0, 256)
+    assert !c.want_buffer_range(bgpu_gl.UNIFORM_BUFFER, 0, 100, 0, 256)
+    assert c.want_buffer_range(bgpu_gl.UNIFORM_BUFFER, 0, 100, 256, 256)
+    assert c.want_buffer_range(bgpu_gl.SHADER_STORAGE_BUFFER, 0, 100, 0, 256)
+    assert !c.want_buffer_range(bgpu_gl.SHADER_STORAGE_BUFFER, 0, 100, 0, 256)
+    assert c.stats.buffer_range_calls == 3 && c.stats.buffer_range_skipped == 2
+
+    // Texture unit, bound texture, mip levels, depth/stencil mode, cross-unit level invalidation, and sampler
+    let p1 = c.prepare_bind_texture(0, bgpu_gl.TEXTURE_2D, 50, 0, 3, false, 0)
+    assert p1.need_active && p1.need_bind && p1.need_levels && !p1.need_ds_mode
+    let p2 = c.prepare_bind_texture(0, bgpu_gl.TEXTURE_2D, 50, 0, 3, false, 0)
+    assert !p2.need_active && !p2.need_bind && !p2.need_levels && !p2.need_ds_mode
+    // Binding the same texture on unit 1 with different levels mutates texture 50's level parameters.
+    let p3 = c.prepare_bind_texture(1, bgpu_gl.TEXTURE_2D, 50, 1, 2, false, 0)
+    assert p3.need_active && p3.need_bind && p3.need_levels
+    // Re-binding texture 50 on unit 0 must re-apply levels (0, 3) even though unit 0 still has tex 50 bound.
+    let p4 = c.prepare_bind_texture(0, bgpu_gl.TEXTURE_2D, 50, 0, 3, false, 0)
+    assert p4.need_active && !p4.need_bind && p4.need_levels
+    assert c.want_sampler(0, 70) && !c.want_sampler(0, 70) && c.want_sampler(0, 71)
+    assert c.stats.sampler_calls == 2 && c.stats.sampler_skipped == 1
+
+    // Viewport, depth range, scissor
+    assert c.want_viewport(0, 0, 1920, 1080) && !c.want_viewport(0, 0, 1920, 1080)
+    assert c.want_depth_range(0.0f32.to_bits(), 1.0f32.to_bits()) && !c.want_depth_range(0.0f32.to_bits(), 1.0f32.to_bits())
+    assert c.want_scissor_rect(0, 0, 1920, 1080) && !c.want_scissor_rect(0, 0, 1920, 1080)
+    assert c.want_scissor_enabled(true) && !c.want_scissor_enabled(true)
+
+    // Blend global + indexed coherence
+    assert c.want_color_mask(0xF) && !c.want_color_mask(0xF)
+    assert !c.want_color_maski(2, 0xF)
+    assert c.want_color_maski(2, 0x3)
+    // After target 2 diverged, global `want_color_mask(0xF)` must NOT skip.
+    assert c.want_color_mask(0xF)
+    assert !c.want_color_maski(2, 0xF)
+    assert c.want_blend_enabled(true) && !c.want_blend_enabled(true)
+    assert c.want_blend_equation(bgpu_gl.FUNC_ADD, bgpu_gl.FUNC_ADD) && !c.want_blend_equation(bgpu_gl.FUNC_ADD, bgpu_gl.FUNC_ADD)
+    assert c.want_blend_func(bgpu_gl.SRC_ALPHA, bgpu_gl.ONE_MINUS_SRC_ALPHA, bgpu_gl.ONE, bgpu_gl.ONE_MINUS_SRC_ALPHA)
+    assert !c.want_blend_func(bgpu_gl.SRC_ALPHA, bgpu_gl.ONE_MINUS_SRC_ALPHA, bgpu_gl.ONE, bgpu_gl.ONE_MINUS_SRC_ALPHA)
+
+    // Depth & cull
+    assert c.want_depth_test(true) && !c.want_depth_test(true)
+    assert c.want_depth_write(1) && !c.want_depth_write(1)
+    assert c.want_depth_func(bgpu_gl.LESS) && !c.want_depth_func(bgpu_gl.LESS)
+    assert c.want_cull_enabled(true) && !c.want_cull_enabled(true)
+    assert c.want_cull_mode(bgpu_gl.BACK) && !c.want_cull_mode(bgpu_gl.BACK)
+    assert c.want_front_face(bgpu_gl.CCW) && !c.want_front_face(bgpu_gl.CCW)
+
+    // Full invalidation forces everything to re-emit while keeping accumulated stats
+    let prev_prog_calls = c.stats.program_calls
+    c.invalidate()
+    assert c.stats.program_calls == prev_prog_calls
+    assert c.want_program(11)
+    assert c.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, 7)
+    assert c.want_viewport(0, 0, 1920, 1080)
+    assert c.want_scissor_enabled(true)
+    assert c.want_blend_enabled(true)
+    assert c.want_depth_test(true)
+    assert c.want_cull_enabled(true)
+}
+
+test "CommandEncoder skips identical set_bind_group calls and re-emits on dynamic offset, layout, or texture copy" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+        let layout1 = keep_words(make_test_layout_words()) ?? 0
+        defer free_words(layout1)
+        let layout2 = keep_words(make_test_layout_words()) ?? 0
+        defer free_words(layout2)
+        let static_group = keep_words(make_test_group_words(10, false, 11, 12, 13)) ?? 0
+        defer free_words(static_group)
+        let dyn_group = keep_words(make_test_group_words(20, true, 21, 22, 23)) ?? 0
+        defer free_words(dyn_group)
+
+        let e = encoder(0)
+        e.begin_encoding(.None)
+        let pl1 = bgpu_hal.PipelineLayout { raw: layout1 }
+        let pl2 = bgpu_hal.PipelineLayout { raw: layout2 }
+        let g_static = bgpu_hal.BindGroup { raw: static_group }
+        let g_dyn = bgpu_hal.BindGroup { raw: dyn_group }
+
+        // First static bind emits UBO, SSBO, and texture (3 binding commands).
+        e.set_bind_group(pl1, 0, g_static, [])
+        let bufs1 = found(e, OP_BIND_BUFFER).len()
+        let texs1 = found(e, OP_BIND_TEXTURE).len()
+        assert bufs1 == 2 && texs1 == 1 && e.state.dedup_bind_groups == 0
+
+        // Identical static bind is skipped completely (0 new commands).
+        e.set_bind_group(pl1, 0, g_static, [])
+        assert found(e, OP_BIND_BUFFER).len() == bufs1 && found(e, OP_BIND_TEXTURE).len() == texs1
+        assert e.state.dedup_bind_groups == 1
+
+        // Dynamic bind group: first call emits, identical dynamic offset skips, changed dynamic offset re-emits.
+        e.set_bind_group(pl1, 0, g_dyn, [256])
+        let bufs2 = found(e, OP_BIND_BUFFER).len()
+        assert bufs2 == bufs1 + 2
+        e.set_bind_group(pl1, 0, g_dyn, [256])
+        assert found(e, OP_BIND_BUFFER).len() == bufs2 && e.state.dedup_bind_groups == 2
+        e.set_bind_group(pl1, 0, g_dyn, [512])
+        assert found(e, OP_BIND_BUFFER).len() == bufs2 + 2
+
+        // Different PipelineLayout invalidates cached bind groups and re-emits even with same group & offsets.
+        let bufs3 = found(e, OP_BIND_BUFFER).len()
+        e.set_bind_group(pl2, 0, g_dyn, [512])
+        assert found(e, OP_BIND_BUFFER).len() == bufs3 + 2
+
+        // Texture upload invalidates cached bind groups because `glBindTexture` mutates the active unit.
+        let dst_tex = bgpu_hal.Texture {
+            raw: TextureBits { name: 99, target: bgpu_gl.TEXTURE_2D, kind: KIND_TEXTURE, mip_levels: 1 }.pack(),
+            id: 1, format: bgpu_types.TextureFormat.Rgba8Unorm,
+            copy_size: bgpu_hal.CopyExtent { width: 4, height: 4, depth: 1 },
+        }
+        let copy_region = bgpu_hal.BufferTextureCopy {
+            buffer_layout: bgpu_types.TexelCopyBufferLayout { offset: 0, bytes_per_row: .Some(16), rows_per_image: .Some(4) },
+            texture_base: bgpu_hal.TextureCopyBase {
+                mip_level: 0, array_layer: 0, origin: bgpu_types.Origin3d { x: 0, y: 0, z: 0 }, aspect: bgpu_hal.FormatAspects.COLOR,
+            },
+            size: bgpu_hal.CopyExtent { width: 4, height: 4, depth: 1 },
+        }
+        e.copy_buffer_to_texture(bgpu_hal.Buffer { raw: 77 }, dst_tex, [copy_region])
+        let texs_before = found(e, OP_BIND_TEXTURE).len()
+        e.set_bind_group(pl2, 0, g_dyn, [512])
+        assert found(e, OP_BIND_TEXTURE).len() == texs_before + 1
+
+        CommandEncoder.close(move e)
+    } }
+}
+
+test "consecutive UI passes and command buffers emit zero redundant GLES state calls (GLES 3.0 & 3.1 paths)" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+        let pipe_raw = keep_words(make_test_pipeline_words(101, true, true, bgpu_gl.BACK, 3)) ?? 0
+        defer free_words(pipe_raw)
+        let layout_raw = keep_words(make_test_layout_words()) ?? 0
+        defer free_words(layout_raw)
+        let group_raw = keep_words(make_test_group_words(201, false, 202, 203, 204)) ?? 0
+        defer free_words(group_raw)
+
+        let pipeline = bgpu_hal.RenderPipeline { raw: pipe_raw }
+        let layout = bgpu_hal.PipelineLayout { raw: layout_raw }
+        let group = bgpu_hal.BindGroup { raw: group_raw }
+        let cfg = ReplayConfig {}
+
+        // Test both GLES 3.0 (`caps = 0`, OP_SET_ATTRIBUTE_BUFFER) and GLES 3.1/GL 4.3 (`VERTEX_BUFFER_LAYOUT`).
+        for caps in [0u32, PrivateCapabilities.VERTEX_BUFFER_LAYOUT] {
+            let e = encoder(caps)
+            // Command buffer 1: two identical consecutive render passes in one encoder.
+            e.begin_encoding(.None)
+            record_ui_pass(mut e, 301, .Some(302), 1920, 1080, pipeline, layout, group)
+            let pass1_end = e.now.commands.len()
+            record_ui_pass(mut e, 301, .Some(302), 1920, 1080, pipeline, layout, group)
+            // Zero `OP_UNSET_ATTRIBUTE` churn across pass boundaries, and bind group 0 was deduped on pass 2.
+            assert found(e, OP_UNSET_ATTRIBUTE).is_empty()
+            assert e.state.dedup_bind_groups == 1
+
+            let w = Walk {}
+            // Replay pass 1 commands first to prime `w.cache`.
+            let pass1_rec = Recorded { commands: e.now.commands.slice(0, pass1_end) }
+            replay_recorded_cache(mut w, pass1_rec, cfg)
+            assert w.cache.stats.program_calls == 1
+            assert w.cache.stats.fbo_calls == 1
+            assert w.cache.stats.fbo_attach_calls == 2
+            assert w.cache.stats.vao_calls == 1
+            assert w.cache.stats.buffer_range_calls == 2
+            assert w.cache.stats.bound_tex_calls == 1
+            assert w.cache.stats.sampler_calls == 1
+
+            // Reset stats and replay pass 2 commands: EVERY redundant GL state call must be 0!
+            w.cache.reset_stats()
+            let pass2_rec = Recorded { commands: e.now.commands.slice(pass1_end, e.now.commands.len()) }
+            replay_recorded_cache(mut w, pass2_rec, cfg)
+            let s2 = w.cache.stats
+            assert s2.program_calls == 0 && s2.program_skipped == 1
+            assert s2.fbo_calls == 0 && s2.fbo_skipped == 1
+            assert s2.fbo_attach_calls == 0 && s2.fbo_attach_skipped == 2
+            assert s2.fbo_detach_calls == 0
+            assert s2.vao_calls == 0 && s2.vao_skipped == 1
+            assert s2.draw_buffers_calls == 0 && s2.draw_buffers_skipped == 1
+            assert s2.buffer_range_calls == 0
+            assert s2.active_tex_calls == 0 && s2.bound_tex_calls == 0 && s2.tex_param_calls == 0
+            assert s2.sampler_calls == 0
+            assert s2.viewport_calls == 0 && s2.viewport_skipped == 2
+            assert s2.depth_range_calls == 0 && s2.depth_range_skipped == 2
+            assert s2.scissor_calls == 0 && s2.scissor_skipped == 4
+            assert s2.blend_calls == 0 && s2.color_mask_calls == 0
+            assert s2.depth_calls == 0
+            assert s2.cull_calls == 0
+            assert s2.attrib_calls == 0 && s2.vertex_buf_calls == 0
+            assert s2.array_buf_calls == 0 && s2.elem_buf_calls == 0
+
+            // Command buffer 2 (brand-new `begin_encoding` in the same `Queue.submit`):
+            // Even though the encoder re-emits `set_bind_group` / `set_render_pipeline` / `set_vertex_buffer`,
+            // `GlStateCache` across the submit still produces ZERO redundant GL calls!
+            e.begin_encoding(.None)
+            record_ui_pass(mut e, 301, .Some(302), 1920, 1080, pipeline, layout, group)
+            w.cache.reset_stats()
+            replay_recorded_cache(mut w, e.now, cfg)
+            let s3 = w.cache.stats
+            assert s3.program_calls == 0 && s3.program_skipped == 1
+            assert s3.fbo_calls == 0 && s3.fbo_attach_calls == 0 && s3.fbo_detach_calls == 0
+            assert s3.vao_calls == 0 && s3.vao_skipped == 1
+            assert s3.buffer_range_calls == 0 && s3.buffer_range_skipped == 2
+            assert s3.active_tex_calls == 0 && s3.bound_tex_calls == 0 && s3.tex_param_calls == 0
+            assert s3.bound_tex_skipped == 1 && s3.tex_param_skipped == 2
+            assert s3.sampler_calls == 0 && s3.sampler_skipped == 1
+            assert s3.viewport_calls == 0 && s3.depth_range_calls == 0 && s3.scissor_calls == 0
+            assert s3.blend_calls == 0 && s3.color_mask_calls == 0
+            assert s3.depth_calls == 0 && s3.cull_calls == 0
+            assert s3.attrib_calls == 0 && s3.vertex_buf_calls == 0 && s3.elem_buf_calls == 0
+
+            CommandEncoder.close(move e)
+        }
+    } }
+}
+
+test "GlStateCache disables only stale attributes on pipeline shrink, detaches only dropped FBO slots, and invalidates on copies/barriers" {
+    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+        let pipe3_raw = keep_words(make_test_pipeline_words(101, true, true, bgpu_gl.BACK, 3)) ?? 0
+        defer free_words(pipe3_raw)
+        let pipe1_raw = keep_words(make_test_pipeline_words(102, false, false, 0, 1)) ?? 0
+        defer free_words(pipe1_raw)
+        let layout_raw = keep_words(make_test_layout_words()) ?? 0
+        defer free_words(layout_raw)
+        let group_raw = keep_words(make_test_group_words(201, false, 202, 203, 204)) ?? 0
+        defer free_words(group_raw)
+
+        let p3 = bgpu_hal.RenderPipeline { raw: pipe3_raw }
+        let p1 = bgpu_hal.RenderPipeline { raw: pipe1_raw }
+        let layout = bgpu_hal.PipelineLayout { raw: layout_raw }
+        let group = bgpu_hal.BindGroup { raw: group_raw }
+        let cfg = ReplayConfig {}
+
+        let e = encoder(0)
+        e.begin_encoding(.None)
+        // Pass 1: color + depth-stencil, 3 vertex attributes {0, 1, 2}.
+        record_ui_pass(mut e, 301, .Some(302), 1920, 1080, p3, layout, group)
+        let w = Walk {}
+        replay_recorded_cache(mut w, e.now, cfg)
+        assert w.cache.attrib_mask == 0b111u32
+
+        // Pass 2: color-only (drops depth-stencil, keeps color tex 301) and 1-attribute pipeline {0}.
+        e.begin_encoding(.None)
+        record_ui_pass(mut e, 301, .None, 1920, 1080, p1, layout, group)
+        w.cache.reset_stats()
+        replay_recorded_cache(mut w, e.now, cfg)
+        // Color target 301 was NOT re-attached; ONLY the dropped depth-stencil slot was detached!
+        assert w.cache.stats.fbo_attach_calls == 0 && w.cache.stats.fbo_attach_skipped == 1
+        assert w.cache.stats.fbo_detach_calls == 1
+        // Attributes 1 and 2 were disabled; attribute 0 stayed enabled!
+        assert w.cache.attrib_mask == 0b001u32
+        assert w.cache.stats.program_calls == 1
+
+        // Buffer barrier with VERTEX usage invalidates attribute 0 pointer, forcing rebind on next draw.
+        e.begin_encoding(.None)
+        e.push(Command { op: OP_BUFFER_BARRIER, a: 999, b: bgpu_types.BufferUses.VERTEX.to_u32() })
+        record_ui_pass(mut e, 301, .None, 1920, 1080, p1, layout, group)
+        w.cache.reset_stats()
+        replay_recorded_cache(mut w, e.now, cfg)
+        assert w.cache.stats.attrib_calls >= 1 && w.cache.stats.array_buf_calls >= 1
+
+        // Texture upload onto active unit invalidates bound texture, forcing rebind on next pass.
+        e.begin_encoding(.None)
+        let dst_tex = bgpu_hal.Texture {
+            raw: TextureBits { name: 777, target: bgpu_gl.TEXTURE_2D, kind: KIND_TEXTURE, mip_levels: 1 }.pack(),
+            id: 1, format: bgpu_types.TextureFormat.Rgba8Unorm,
+            copy_size: bgpu_hal.CopyExtent { width: 4, height: 4, depth: 1 },
+        }
+        let copy_region = bgpu_hal.BufferTextureCopy {
+            buffer_layout: bgpu_types.TexelCopyBufferLayout { offset: 0, bytes_per_row: .Some(16), rows_per_image: .Some(4) },
+            texture_base: bgpu_hal.TextureCopyBase {
+                mip_level: 0, array_layer: 0, origin: bgpu_types.Origin3d { x: 0, y: 0, z: 0 }, aspect: bgpu_hal.FormatAspects.COLOR,
+            },
+            size: bgpu_hal.CopyExtent { width: 4, height: 4, depth: 1 },
+        }
+        e.copy_buffer_to_texture(bgpu_hal.Buffer { raw: 77 }, dst_tex, [copy_region])
+        record_ui_pass(mut e, 301, .None, 1920, 1080, p1, layout, group)
+        w.cache.reset_stats()
+        replay_recorded_cache(mut w, e.now, cfg)
+        // 1 bind for the upload (tex 777) + 1 rebind back to tex 204 = 2 bound_tex_calls.
+        assert w.cache.stats.bound_tex_calls == 2
+
+        // Queue boundary invalidation resets all cached state.
+        w.cache.invalidate()
+        w.cache.reset_stats()
+        e.begin_encoding(.None)
+        record_ui_pass(mut e, 301, .None, 1920, 1080, p1, layout, group)
+        replay_recorded_cache(mut w, e.now, cfg)
+        assert w.cache.stats.program_calls == 1
+        assert w.cache.stats.fbo_calls == 1
+        assert w.cache.stats.vao_calls == 1
+        assert w.cache.stats.bound_tex_calls == 1
+        assert w.cache.stats.buffer_range_calls == 2
+
+        CommandEncoder.close(move e)
+    } }
+}

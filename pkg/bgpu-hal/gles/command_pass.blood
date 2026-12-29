@@ -12,6 +12,15 @@ namespace bgpu_hal.gles
     offset: u32 = 0
 }
 
+/// Cached `set_bind_group` entry for deduplicating identical bindings during encoding.
+@derive(Copy, Eq) struct BoundGroupSlot {
+    valid: bool = false
+    layout_raw: u64 = 0
+    group_raw: u64 = 0
+    offset_count: u32 = 0
+    offsets: [u32; 8] = [0; 8]
+}
+
 /// What the context will be told of when the queue comes to the end of what is recorded so far.
 struct State {
     topology: u32 = 0
@@ -32,6 +41,12 @@ struct State {
     /// The samplers of the groups, and which of them each texture is used with.
     samplers: [u32; 16] = [0; 16]
     sampler_of: [u32; 16] = [0xFFFF_FFFF; 16]
+    /// Bitmask of texture units whose sampler binding must be flushed before the next draw/dispatch.
+    dirty_sampler_units: u32 = 0
+    /// Last bound group per index (with layout + dynamic offsets) to skip identical `set_bind_group`.
+    last_bind_layout_raw: u64 = 0
+    bound_groups: [BoundGroupSlot; 8] = [BoundGroupSlot {}; 8]
+    dedup_bind_groups: u64 = 0
     render_width: u32 = 0
     render_height: u32 = 0
     resolves: Vec<Command> = []
@@ -51,6 +66,12 @@ struct State {
     /// A query, or zero.
     end_of_pass_timestamp: u32 = 0
     clip_distances: u32 = 0
+}
+
+/// Invalidates cached bind-group slots (e.g., when a copy/upload mutates texture bindings).
+fn State.invalidate_bind_groups(mut s: State) {
+    s.last_bind_layout_raw = 0
+    s.bound_groups = [BoundGroupSlot {}; 8]
 }
 
 /// Back to what a command buffer starts with. The vectors keep their memory.
@@ -94,16 +115,29 @@ fn CommandEncoder.begin_render_pass(mut e: CommandEncoder, desc: bgpu_hal.Render
     assert n <= bgpu_hal.MAX_COLOR_ATTACHMENTS
     let kind_of_first = KIND_TEXTURE
     let is_external = false
+    let attachment_mask = 0u32
     for i in 0..n {
         let .Some(at) = desc.color_attachments[i] else { continue }
+        attachment_mask |= 1u32 << i.to_u32()
         let kind = TextureBits.of(at.target.view.raw).kind
         if i == 0 { kind_of_first = kind }
         if kind == KIND_FRAMEBUFFER { is_external = true }
     }
+    if desc.depth_stencil_attachment is .Some(at) {
+        let v = ViewParts.of(at.target.view)
+        if v.aspects == bgpu_hal.FormatAspects.DEPTH {
+            attachment_mask |= FBO_MASK_DEPTH
+        } else if v.aspects == bgpu_hal.FormatAspects.STENCIL {
+            attachment_mask |= FBO_MASK_STENCIL
+        } else {
+            attachment_mask |= FBO_MASK_DEPTH_STENCIL
+        }
+    }
     // A framebuffer of the caller's has all its attachments already.
     assert !is_external || n == 1
     let is_default = kind_of_first == KIND_DEFAULT
-    e.push(Command { op: OP_RESET_FRAMEBUFFER | (word_of(is_default) << 8) })
+    let reset_flags = (if is_default { RESET_FBO_DEFAULT } else { 0u32 }) | (if is_external { RESET_FBO_EXTERNAL } else { 0u32 })
+    e.push(Command { op: OP_RESET_FRAMEBUFFER | (reset_flags << 8), a: attachment_mask })
     if !is_default { e.bind_attachments(desc) }
 
     let (w, h) = (desc.extent.width, desc.extent.height)
@@ -183,17 +217,9 @@ fn CommandEncoder.end_render_pass(mut e: CommandEncoder) {
     e.state.dirty_buffers = 0
     e.state.active_first_instance = 0
     e.state.color_targets.clear()
-    e.unset_attributes()
+    e.state.attributes.clear()
     e.state.primitive = PrimitiveState {}
     e.finish_timestamps()
-}
-
-priv fn CommandEncoder.unset_attributes(mut e: CommandEncoder) {
-    for i in 0..e.state.attributes.len() / ATTRIBUTE_WORDS {
-        let location = e.state.attributes[i * ATTRIBUTE_WORDS]
-        e.push(Command { op: OP_UNSET_ATTRIBUTE, a: location })
-    }
-    e.state.attributes.clear()
 }
 
 fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: bgpu_hal.ComputePassDescriptor) needs { bgpu_hal.Gpu } {
@@ -209,19 +235,49 @@ fn CommandEncoder.end_compute_pass(mut e: CommandEncoder) {
 
 // ---------------------------------------------------------------- groups
 
-/// Tells OpenGL the sampler of each texture slot whose texture or whose sampler changed. Both masks have a bit for each slot.
+/// Marks texture units whose texture or sampler changed so `flush_samplers` emits one final
+/// `OP_BIND_SAMPLER` right before draw/dispatch (avoiding `sampler=0` thrash when a pipeline is
+/// bound before its bind groups).
 priv fn CommandEncoder.rebind_samplers(mut e: CommandEncoder, dirty_textures: u32, dirty_samplers: u32) {
     if dirty_textures | dirty_samplers == 0 { return }
     for i in 0..MAX_TEXTURE_SLOTS {
         let own = e.state.sampler_of[i]
         let has_sampler = own != NO_SLOT
         if dirty_textures & (1 << i.to_u32()) == 0 && !(has_sampler && dirty_samplers & (1 << own) != 0) { continue }
-        let sampler = if has_sampler { e.state.samplers[own.to_u64()] } else { 0 }
-        e.push(Command { op: OP_BIND_SAMPLER | (i.to_u32() << 8), a: sampler })
+        e.state.dirty_sampler_units |= 1u32 << i.to_u32()
+    }
+}
+
+/// Emits pending `OP_BIND_SAMPLER` commands for texture units marked dirty since the last draw/dispatch.
+@inline priv fn CommandEncoder.flush_samplers(mut e: CommandEncoder) {
+    let pending = e.state.dirty_sampler_units
+    if pending == 0 { return }
+    e.state.dirty_sampler_units = 0
+    while pending != 0 {
+        let i = pending.trailing_zeros()
+        pending &= pending - 1
+        let own = e.state.sampler_of[i.to_u64()]
+        let sampler = if own != NO_SLOT { e.state.samplers[own.to_u64()] } else { 0 }
+        e.push(Command { op: OP_BIND_SAMPLER | (i << 8), a: sampler })
     }
 }
 
 @inline(never) fn CommandEncoder.set_bind_group(mut e: CommandEncoder, layout: bgpu_hal.PipelineLayout, index: u32, group: bgpu_hal.BindGroup, offsets: [u32]) needs { bgpu_hal.Gpu } {
+    if layout.raw != e.state.last_bind_layout_raw {
+        e.state.bound_groups = [BoundGroupSlot {}; 8]
+        e.state.last_bind_layout_raw = layout.raw
+    }
+    let slot_idx = index.to_u64()
+    if slot_idx < bgpu_hal.MAX_BIND_GROUPS && offsets.len() <= 8 {
+        let prev = e.state.bound_groups[slot_idx]
+        if prev.valid && prev.layout_raw == layout.raw && prev.group_raw == group.raw && prev.offset_count == offsets.len().to_u32() {
+            let same_offsets = for k in 0..offsets.len() { if prev.offsets[k] != offsets[k] { break false } } else { true }
+            if same_offsets {
+                e.state.dedup_bind_groups += 1
+                return
+            }
+        }
+    }
     if group.raw != e.group_raw {
         load_words(group.raw, mut e.group)
         e.group_raw = group.raw
@@ -261,6 +317,15 @@ priv fn CommandEncoder.rebind_samplers(mut e: CommandEncoder, dirty_textures: u3
         }
     }
     e.rebind_samplers(dirty_textures, dirty_samplers)
+    if slot_idx < bgpu_hal.MAX_BIND_GROUPS && offsets.len() <= 8 {
+        let saved = [0u32; 8]
+        for k in 0..offsets.len() { saved[k] = offsets[k] }
+        e.state.bound_groups[slot_idx] = BoundGroupSlot {
+            valid: true, layout_raw: layout.raw, group_raw: group.raw, offset_count: offsets.len().to_u32(), offsets: saved,
+        }
+    } else if slot_idx < bgpu_hal.MAX_BIND_GROUPS {
+        e.state.bound_groups[slot_idx] = BoundGroupSlot {}
+    }
 }
 
 /// `offset` is in bytes.
@@ -289,12 +354,23 @@ priv fn CommandEncoder.push_immediates(mut e: CommandEncoder, first: u64, end: u
 // ---------------------------------------------------------------- pipelines
 
 /// Reads the words of a pipeline, and sets what is its program's.
-priv fn CommandEncoder.use_program(mut e: CommandEncoder, raw: u64) needs { bgpu_hal.Gpu } {
+priv fn CommandEncoder.use_program(mut e: CommandEncoder, raw: u64, is_render: bool) needs { bgpu_hal.Gpu } {
     if raw != e.pipeline_raw {
         load_words(raw, mut e.pipeline)
         e.pipeline_raw = raw
     }
-    e.push(Command { op: OP_SET_PROGRAM, a: e.pipeline[PROGRAM_NAME] })
+    let attrib_mask = 0u32
+    if is_render {
+        let targets = PIPELINE_WORDS + e.pipeline[PROGRAM_IMMEDIATES].to_u64() * IMMEDIATE_WORDS
+        let buffers = targets + e.pipeline[PIPELINE_COUNTS].to_u64() * TARGET_WORDS
+        let attributes = buffers + e.pipeline[PIPELINE_COUNTS + 1].to_u64() * VERTEX_BUFFER_WORDS
+        let count = e.pipeline[PIPELINE_COUNTS + 2].to_u64()
+        for i in 0..count {
+            let loc = e.pipeline[attributes + i * ATTRIBUTE_WORDS]
+            if loc < 32 { attrib_mask |= 1u32 << loc }
+        }
+    }
+    e.push(Command { op: OP_SET_PROGRAM, a: e.pipeline[PROGRAM_NAME], b: attrib_mask, c: word_of(is_render) })
     e.state.first_instance = e.pipeline[PROGRAM_FIRST_INSTANCE]
     e.state.immediates.clear()
     let words = e.pipeline[PROGRAM_IMMEDIATES].to_u64() * IMMEDIATE_WORDS
@@ -315,10 +391,10 @@ priv fn CommandEncoder.use_program(mut e: CommandEncoder, raw: u64) needs { bgpu
     e.rebind_samplers(dirty, 0)
 }
 
-@inline(never) fn CommandEncoder.set_compute_pipeline(mut e: CommandEncoder, p: bgpu_hal.ComputePipeline) needs { bgpu_hal.Gpu } { e.use_program(p.raw) }
+@inline(never) fn CommandEncoder.set_compute_pipeline(mut e: CommandEncoder, p: bgpu_hal.ComputePipeline) needs { bgpu_hal.Gpu } { e.use_program(p.raw, false) }
 
 @inline(never) fn CommandEncoder.set_render_pipeline(mut e: CommandEncoder, p: bgpu_hal.RenderPipeline) needs { bgpu_hal.Gpu } {
-    e.use_program(p.raw)
+    e.use_program(p.raw, true)
     e.state.topology = e.pipeline[PIPELINE_TOPOLOGY]
     let targets = PIPELINE_WORDS + e.pipeline[PROGRAM_IMMEDIATES].to_u64() * IMMEDIATE_WORDS
     let buffers = targets + e.pipeline[PIPELINE_COUNTS].to_u64() * TARGET_WORDS
@@ -350,7 +426,7 @@ priv fn CommandEncoder.set_vertex_layout(mut e: CommandEncoder, buffers: u64, at
             })
         }
     } else {
-        e.unset_attributes()
+        e.state.attributes.clear()
         e.state.dirty_buffers = 0
         for i in 0..count {
             let at = attributes + i * ATTRIBUTE_WORDS
@@ -540,6 +616,7 @@ priv fn CommandEncoder.rebind_vertex_data(mut e: CommandEncoder, first_instance:
 }
 
 @inline priv fn CommandEncoder.prepare_draw(mut e: CommandEncoder, first_instance: u32) {
+    e.flush_samplers()
     let first = if e.can(PrivateCapabilities.FULLY_FEATURED_INSTANCING) { 0 } else { first_instance }
     if first != e.state.active_first_instance {
         e.state.dirty_buffers |= e.state.instance_buffers
@@ -577,8 +654,14 @@ fn CommandEncoder.draw_indexed_indirect(mut e: CommandEncoder, b: bgpu_hal.Buffe
 }
 
 /// OpenGL refuses a dispatch of nothing.
-@inline(never) fn CommandEncoder.dispatch_workgroups(mut e: CommandEncoder, x: u32, y: u32, z: u32) { if x != 0 && y != 0 && z != 0 { e.push(Command { op: OP_DISPATCH, a: x, b: y, c: z }) } }
+@inline(never) fn CommandEncoder.dispatch_workgroups(mut e: CommandEncoder, x: u32, y: u32, z: u32) {
+    if x != 0 && y != 0 && z != 0 {
+        e.flush_samplers()
+        e.push(Command { op: OP_DISPATCH, a: x, b: y, c: z })
+    }
+}
 
 @inline(never) fn CommandEncoder.dispatch_workgroups_indirect(mut e: CommandEncoder, b: bgpu_hal.Buffer, offset: u64) {
+    e.flush_samplers()
     e.push(Command { op: OP_DISPATCH_INDIRECT, a: buffer_name(b), b: offset.to_u32() })
 }

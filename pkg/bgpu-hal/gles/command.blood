@@ -117,6 +117,7 @@ fn CommandEncoder.copy_buffer_to_buffer(mut e: CommandEncoder, src: bgpu_hal.Buf
 @inline priv fn depth_of(target: u32, b: bgpu_hal.TextureCopyBase) -> u32 { if target == bgpu_gl.TEXTURE_3D { b.origin.z } else { b.array_layer } }
 
 fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: bgpu_hal.Texture, dst: bgpu_hal.Texture, regions: [bgpu_hal.TextureCopy]) {
+    e.state.invalidate_bind_groups()
     let s = native(src)
     let d = native(dst)
     for i in 0..regions.len() {
@@ -134,6 +135,7 @@ fn CommandEncoder.copy_texture_to_texture(mut e: CommandEncoder, src: bgpu_hal.T
 @inline priv fn format_word(f: TextureFormatDesc) -> u32 { f.external | (f.data_type << 16) }
 
 fn CommandEncoder.copy_buffer_to_texture(mut e: CommandEncoder, src: bgpu_hal.Buffer, dst: bgpu_hal.Texture, regions: [bgpu_hal.BufferTextureCopy]) {
+    e.state.invalidate_bind_groups()
     let t = native(dst)
     let format = describe_texture_format(dst.format)
     let is_compressed = dst.format.is_compressed()

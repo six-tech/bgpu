@@ -1,0 +1,1365 @@
+/// OpenGL ES / OpenGL client-side state cache for `Queue` command execution.
+///
+/// Tracks bound programs, framebuffers (and `draw_fbo` attachments), VAOs, array/element buffers,
+/// UBO/SSBO buffer ranges, active texture unit + bound textures + per-unit levels/samplers,
+/// viewport/depth range, scissor, blend/color-mask/blend-color, depth/stencil/raster flags,
+/// cull/front-face/polygon-mode, and vertex attribute/buffer bindings so redundant driver calls
+/// are skipped across consecutive draws, render passes, and command buffers within a submit.
+namespace bgpu_hal.gles
+
+/// Maximum indexed UBO / SSBO / vertex buffer / attribute / texture slots tracked in `GlStateCache`.
+pub const CACHE_SLOTS: u64 = 16
+/// Maximum color attachments tracked for blend/color-mask and `draw_fbo` attachment dedup.
+pub const CACHE_COLOR_TARGETS: u64 = 8
+
+/// Sentinel `FboAttachment.kind` meaning the attachment slot is explicitly detached.
+const KIND_DETACHED: u32 = 0xFFFF_FFFF
+
+/// Attachment bitmask flags encoded in `OP_RESET_FRAMEBUFFER.a`.
+const FBO_MASK_DEPTH: u32 = 1 << 8
+const FBO_MASK_STENCIL: u32 = 1 << 9
+const FBO_MASK_DEPTH_STENCIL: u32 = 1 << 10
+const FBO_MASK_ALL: u32 = 0x7FF
+
+/// Flag bits encoded in `OP_RESET_FRAMEBUFFER` bits `8..15`.
+const RESET_FBO_DEFAULT: u32 = 1 << 0
+const RESET_FBO_EXTERNAL: u32 = 1 << 1
+
+/// Cached `glBindBufferRange` state for one UBO or SSBO slot.
+@derive(Copy, Eq) pub struct BufferRangeBinding {
+    pub valid: bool = false
+    pub buffer: u32 = 0
+    pub offset: u32 = 0
+    pub size: u32 = 0
+}
+
+/// Cached `glBindTexture` state for one texture unit.
+@derive(Copy, Eq) pub struct BoundTexture {
+    pub valid: bool = false
+    pub target: u32 = 0
+    pub name: u32 = 0
+}
+
+/// Cached `glTexParameteri` base/max level (and optional depth/stencil mode) for one texture unit.
+@derive(Copy, Eq) pub struct TextureLevels {
+    pub valid: bool = false
+    pub base_level: u32 = 0
+    pub max_level: u32 = 0
+    pub ds_mode_valid: bool = false
+    pub ds_mode: u32 = 0
+}
+
+/// Cached `glBindSampler` state for one texture unit.
+@derive(Copy, Eq) pub struct BoundSampler {
+    pub valid: bool = false
+    pub sampler: u32 = 0
+}
+
+/// Cached viewport rectangle and depth range (`f32.to_bits()`).
+@derive(Copy, Eq) pub struct ViewportState {
+    pub valid: bool = false
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub depth_valid: bool = false
+    pub min_depth_bits: u32 = 0
+    pub max_depth_bits: u32 = 0
+}
+
+/// Cached scissor test enable and rectangle.
+@derive(Copy, Eq) pub struct ScissorState {
+    pub enabled_valid: bool = false
+    pub enabled: bool = false
+    pub rect_valid: bool = false
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+/// Cached per-draw-buffer blend and color-write mask state.
+@derive(Copy, Eq) pub struct TargetBlendState {
+    pub color_mask_valid: bool = false
+    /// Bit 0 = R, bit 1 = G, bit 2 = B, bit 3 = A.
+    pub color_mask: u8 = 0
+    pub blend_enabled_valid: bool = false
+    pub blend_enabled: bool = false
+    pub eq_valid: bool = false
+    pub color_eq: u32 = 0
+    pub alpha_eq: u32 = 0
+    pub func_valid: bool = false
+    pub color_src: u32 = 0
+    pub color_dst: u32 = 0
+    pub alpha_src: u32 = 0
+    pub alpha_dst: u32 = 0
+}
+
+/// Cached depth test, depth write mask, and depth comparison function.
+@derive(Copy, Eq) pub struct DepthState {
+    pub test_valid: bool = false
+    pub test_enabled: bool = false
+    pub write_valid: bool = false
+    pub write_mask: u8 = 0
+    pub func_valid: bool = false
+    pub func: u32 = 0
+}
+
+/// Cached face culling, front-face winding, and polygon fill mode.
+@derive(Copy, Eq) pub struct CullState {
+    pub enabled_valid: bool = false
+    pub enabled: bool = false
+    pub mode_valid: bool = false
+    pub mode: u32 = 0
+    pub front_face_valid: bool = false
+    pub front_face: u32 = 0
+    pub polygon_mode_valid: bool = false
+    pub polygon_mode: u32 = 0
+}
+
+/// Cached `glBindVertexBuffer` and `glVertexBindingDivisor` state for one binding slot.
+@derive(Copy, Eq) pub struct VertexBufferBinding {
+    pub valid: bool = false
+    pub buffer: u32 = 0
+    pub offset: u32 = 0
+    pub stride: u32 = 0
+    pub divisor_valid: bool = false
+    pub divisor: u32 = 0
+}
+
+/// Cached `glVertexAttrib[I]Format` + `glVertexAttribBinding` state for one attribute location.
+@derive(Copy, Eq) pub struct AttribFormatBinding {
+    pub valid: bool = false
+    pub is_int: bool = false
+    pub offset: u32 = 0
+    pub components: u32 = 0
+    pub format: u32 = 0
+    pub slot: u32 = 0
+}
+
+/// Cached `glVertexAttrib[I]Pointer` + `glVertexAttribDivisor` state (GLES 3.0 path).
+@derive(Copy, Eq) pub struct AttribBufferBinding {
+    pub ptr_valid: bool = false
+    pub is_int: bool = false
+    pub offset: u32 = 0
+    pub components: u32 = 0
+    pub format: u32 = 0
+    pub buffer: u32 = 0
+    pub stride: u32 = 0
+    pub divisor_valid: bool = false
+    pub divisor: u32 = 0
+}
+
+/// Cached attachment bound to one slot of `Queue.draw_fbo`.
+@derive(Copy, Eq) pub struct FboAttachment {
+    pub valid: bool = false
+    pub kind: u32 = 0
+    pub target: u32 = 0
+    pub name: u32 = 0
+    pub level: i32 = 0
+    pub layer: u32 = 0
+    pub slice: u32 = 0
+    pub samples: u32 = 1
+}
+
+/// Call vs. deduplicated-skip counters recorded by `GlStateCache`.
+@derive(Copy, Eq) pub struct GlStateStats {
+    pub program_calls: u64 = 0
+    pub program_skipped: u64 = 0
+    pub fbo_calls: u64 = 0
+    pub fbo_skipped: u64 = 0
+    pub fbo_attach_calls: u64 = 0
+    pub fbo_attach_skipped: u64 = 0
+    pub fbo_detach_calls: u64 = 0
+    pub vao_calls: u64 = 0
+    pub vao_skipped: u64 = 0
+    pub array_buf_calls: u64 = 0
+    pub array_buf_skipped: u64 = 0
+    pub elem_buf_calls: u64 = 0
+    pub elem_buf_skipped: u64 = 0
+    pub buffer_range_calls: u64 = 0
+    pub buffer_range_skipped: u64 = 0
+    pub active_tex_calls: u64 = 0
+    pub active_tex_skipped: u64 = 0
+    pub bound_tex_calls: u64 = 0
+    pub bound_tex_skipped: u64 = 0
+    pub tex_param_calls: u64 = 0
+    pub tex_param_skipped: u64 = 0
+    pub sampler_calls: u64 = 0
+    pub sampler_skipped: u64 = 0
+    pub viewport_calls: u64 = 0
+    pub viewport_skipped: u64 = 0
+    pub depth_range_calls: u64 = 0
+    pub depth_range_skipped: u64 = 0
+    pub scissor_calls: u64 = 0
+    pub scissor_skipped: u64 = 0
+    pub blend_calls: u64 = 0
+    pub blend_skipped: u64 = 0
+    pub color_mask_calls: u64 = 0
+    pub color_mask_skipped: u64 = 0
+    pub depth_calls: u64 = 0
+    pub depth_skipped: u64 = 0
+    pub cull_calls: u64 = 0
+    pub cull_skipped: u64 = 0
+    pub attrib_calls: u64 = 0
+    pub attrib_skipped: u64 = 0
+    pub vertex_buf_calls: u64 = 0
+    pub vertex_buf_skipped: u64 = 0
+    pub draw_buffers_calls: u64 = 0
+    pub draw_buffers_skipped: u64 = 0
+}
+
+/// Complete client-side shadow of GLES/GL pipeline and resource binding state.
+@derive(Copy) pub struct GlStateCache {
+    pub program_valid: bool = false
+    pub program: u32 = 0
+
+    pub draw_fbo_valid: bool = false
+    pub draw_fbo: u32 = 0
+    pub read_fbo_valid: bool = false
+    pub read_fbo: u32 = 0
+    pub draw_buffers_valid: bool = false
+    pub draw_buffers_count: u32 = 0
+
+    pub fbo_attached_mask: u32 = FBO_MASK_ALL
+    pub fbo_color: [FboAttachment; 8] = [FboAttachment {}; 8]
+    pub fbo_depth: FboAttachment = FboAttachment {}
+    pub fbo_stencil: FboAttachment = FboAttachment {}
+    pub fbo_depth_stencil: FboAttachment = FboAttachment {}
+
+    pub vao_valid: bool = false
+    pub vao: u32 = 0
+
+    pub array_buf_valid: bool = false
+    pub array_buf: u32 = 0
+    pub elem_buf_valid: bool = false
+    pub elem_buf: u32 = 0
+
+    pub ubo_range: [BufferRangeBinding; 16] = [BufferRangeBinding {}; 16]
+    pub ssbo_range: [BufferRangeBinding; 16] = [BufferRangeBinding {}; 16]
+
+    pub active_tex_valid: bool = false
+    pub active_tex: u32 = 0
+    pub bound_tex: [BoundTexture; 16] = [BoundTexture {}; 16]
+    pub tex_levels: [TextureLevels; 16] = [TextureLevels {}; 16]
+    pub sampler: [BoundSampler; 16] = [BoundSampler {}; 16]
+
+    pub viewport: ViewportState = ViewportState {}
+    pub scissor: ScissorState = ScissorState {}
+
+    pub blend: [TargetBlendState; 8] = [TargetBlendState {}; 8]
+    pub blend_color_valid: bool = false
+    pub blend_color: [u32; 4] = [0; 4]
+
+    pub depth: DepthState = DepthState {}
+    pub stencil_test_valid: bool = false
+    pub stencil_test_enabled: bool = false
+    pub stencil_mask_front_valid: bool = false
+    pub stencil_mask_front: u32 = 0
+    pub stencil_mask_back_valid: bool = false
+    pub stencil_mask_back: u32 = 0
+
+    pub polygon_offset_valid: bool = false
+    pub polygon_offset_enabled: bool = false
+    pub polygon_offset_params_valid: bool = false
+    pub polygon_offset_slope_bits: u32 = 0
+    pub polygon_offset_units_bits: u32 = 0
+
+    pub alpha_to_coverage_valid: bool = false
+    pub alpha_to_coverage_enabled: bool = false
+    pub depth_clamp_valid: bool = false
+    pub depth_clamp_enabled: bool = false
+    pub clip_distances_valid: bool = false
+    pub clip_distances_mask: u8 = 0
+
+    pub cull: CullState = CullState {}
+
+    /// Bitmask of vertex attribute locations `0..31` whose enabled state is known, and their values.
+    pub attrib_enabled_valid: u32 = 0
+    pub attrib_mask: u32 = 0
+    pub vertex_bufs: [VertexBufferBinding; 16] = [VertexBufferBinding {}; 16]
+    pub attrib_formats: [AttribFormatBinding; 16] = [AttribFormatBinding {}; 16]
+    pub attrib_buffers: [AttribBufferBinding; 16] = [AttribBufferBinding {}; 16]
+
+    pub stats: GlStateStats = GlStateStats {}
+}
+
+/// Creates a fresh invalidated `GlStateCache` (all entries unknown).
+pub fn GlStateCache.new() -> GlStateCache { GlStateCache {} }
+
+/// Resets all cached GL state to unknown while preserving accumulated `stats`.
+pub fn GlStateCache.invalidate(mut c: GlStateCache) {
+    let stats = c.stats
+    c = GlStateCache { stats }
+}
+
+/// Resets accumulated `stats` counters without invalidating cached GL state.
+pub fn GlStateCache.reset_stats(mut c: GlStateCache) { c.stats = GlStateStats {} }
+
+// ---------------------------------------------------------------- program & fbo & vao
+
+pub fn GlStateCache.want_program(mut c: GlStateCache, program: u32) -> bool {
+    if c.program_valid && c.program == program {
+        c.stats.program_skipped += 1
+        return false
+    }
+    c.program_valid = true
+    c.program = program
+    c.stats.program_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_framebuffer(mut c: GlStateCache, target: u32, fbo: u32) -> bool {
+    if target == bgpu_gl.DRAW_FRAMEBUFFER {
+        if c.draw_fbo_valid && c.draw_fbo == fbo {
+            c.stats.fbo_skipped += 1
+            return false
+        }
+        c.draw_fbo_valid = true
+        c.draw_fbo = fbo
+        c.stats.fbo_calls += 1
+        return true
+    }
+    if target == bgpu_gl.READ_FRAMEBUFFER {
+        if c.read_fbo_valid && c.read_fbo == fbo {
+            c.stats.fbo_skipped += 1
+            return false
+        }
+        c.read_fbo_valid = true
+        c.read_fbo = fbo
+        c.stats.fbo_calls += 1
+        return true
+    }
+    // `GL_FRAMEBUFFER` binds both draw and read framebuffers.
+    if c.draw_fbo_valid && c.draw_fbo == fbo && c.read_fbo_valid && c.read_fbo == fbo {
+        c.stats.fbo_skipped += 1
+        return false
+    }
+    c.draw_fbo_valid = true
+    c.draw_fbo = fbo
+    c.read_fbo_valid = true
+    c.read_fbo = fbo
+    c.stats.fbo_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_draw_buffers(mut c: GlStateCache, count: u32) -> bool {
+    if c.draw_buffers_valid && c.draw_buffers_count == count {
+        c.stats.draw_buffers_skipped += 1
+        return false
+    }
+    c.draw_buffers_valid = true
+    c.draw_buffers_count = count
+    c.stats.draw_buffers_calls += 1
+    true
+}
+
+pub fn GlStateCache.invalidate_draw_buffers(mut c: GlStateCache) { c.draw_buffers_valid = false }
+
+/// Checks and updates the cached VAO binding. Switching VAOs invalidates VAO-owned state
+/// (`elem_buf`, `attrib_mask`, `vertex_bufs`, `attrib_formats`, `attrib_buffers`).
+pub fn GlStateCache.want_vao(mut c: GlStateCache, vao: u32) -> bool {
+    if c.vao_valid && c.vao == vao {
+        c.stats.vao_skipped += 1
+        return false
+    }
+    c.vao_valid = true
+    c.vao = vao
+    c.elem_buf_valid = false
+    c.attrib_enabled_valid = 0
+    c.attrib_mask = 0
+    c.vertex_bufs = [VertexBufferBinding {}; 16]
+    c.attrib_formats = [AttribFormatBinding {}; 16]
+    c.attrib_buffers = [AttribBufferBinding {}; 16]
+    c.stats.vao_calls += 1
+    true
+}
+
+// ---------------------------------------------------------------- draw_fbo attachments
+
+/// Returns the cached `FboAttachment` for `attachment` on `draw_fbo`, if tracked.
+priv fn GlStateCache.fbo_slot(c: GlStateCache, attachment: u32) -> Option<FboAttachment> {
+    if attachment >= bgpu_gl.COLOR_ATTACHMENT0 && attachment < bgpu_gl.COLOR_ATTACHMENT0 + 8 {
+        return .Some(c.fbo_color[(attachment - bgpu_gl.COLOR_ATTACHMENT0).to_u64()])
+    }
+    if attachment == bgpu_gl.DEPTH_ATTACHMENT { return .Some(c.fbo_depth) }
+    if attachment == bgpu_gl.STENCIL_ATTACHMENT { return .Some(c.fbo_stencil) }
+    if attachment == bgpu_gl.DEPTH_STENCIL_ATTACHMENT { return .Some(c.fbo_depth_stencil) }
+    .None
+}
+
+/// Checks if `draw_fbo` needs `glFramebuffer*` for `attachment`. Updates cache when needed.
+pub fn GlStateCache.want_fbo_attachment(mut c: GlStateCache, attachment: u32, next: FboAttachment) -> bool {
+    if c.fbo_slot(attachment) is .Some(prev) {
+        if prev.valid && prev == next {
+            c.stats.fbo_attach_skipped += 1
+            return false
+        }
+    }
+    if attachment >= bgpu_gl.COLOR_ATTACHMENT0 && attachment < bgpu_gl.COLOR_ATTACHMENT0 + 8 {
+        let idx = attachment - bgpu_gl.COLOR_ATTACHMENT0
+        c.fbo_color[idx.to_u64()] = FboAttachment { valid: true, ..next }
+        c.fbo_attached_mask |= 1u32 << idx
+    } else if attachment == bgpu_gl.DEPTH_ATTACHMENT {
+        c.fbo_depth = FboAttachment { valid: true, ..next }
+        c.fbo_depth_stencil.valid = false
+        c.fbo_attached_mask = (c.fbo_attached_mask & ~FBO_MASK_DEPTH_STENCIL) | FBO_MASK_DEPTH
+    } else if attachment == bgpu_gl.STENCIL_ATTACHMENT {
+        c.fbo_stencil = FboAttachment { valid: true, ..next }
+        c.fbo_depth_stencil.valid = false
+        c.fbo_attached_mask = (c.fbo_attached_mask & ~FBO_MASK_DEPTH_STENCIL) | FBO_MASK_STENCIL
+    } else if attachment == bgpu_gl.DEPTH_STENCIL_ATTACHMENT {
+        c.fbo_depth_stencil = FboAttachment { valid: true, ..next }
+        c.fbo_depth.valid = false
+        c.fbo_stencil.valid = false
+        c.fbo_attached_mask = (c.fbo_attached_mask & ~(FBO_MASK_DEPTH | FBO_MASK_STENCIL)) | FBO_MASK_DEPTH_STENCIL
+    }
+    c.stats.fbo_attach_calls += 1
+    true
+}
+
+/// Computes which `draw_fbo` attachment slots are stale (currently attached but absent from
+/// `next_mask`) and marks them detached in the cache. Returns the bitmask of slots the caller
+/// must detach (bits `0..7` = color, bit `8` = depth, bit `9` = stencil, bit `10` = depth_stencil).
+pub fn GlStateCache.take_stale_fbo_detach_mask(mut c: GlStateCache, next_mask: u32, max_color_attachments: u32) -> u32 {
+    let color_limit = std.num.min(max_color_attachments, 8)
+    let color_bits = if color_limit >= 8 { 0xFFu32 } else { (1u32 << color_limit) - 1 }
+    let stale_colors = c.fbo_attached_mask & color_bits & ~next_mask
+    let detach = stale_colors
+    let detached = FboAttachment { valid: true, kind: KIND_DETACHED }
+    for i in 0..color_limit {
+        if stale_colors & (1u32 << i) != 0 {
+            c.fbo_color[i.to_u64()] = detached
+            c.fbo_attached_mask &= ~(1u32 << i)
+            c.stats.fbo_detach_calls += 1
+        }
+    }
+    let want_ds = next_mask & FBO_MASK_DEPTH_STENCIL != 0
+    let want_d = next_mask & FBO_MASK_DEPTH != 0
+    let want_s = next_mask & FBO_MASK_STENCIL != 0
+    let has_any_ds = c.fbo_attached_mask & (FBO_MASK_DEPTH | FBO_MASK_STENCIL | FBO_MASK_DEPTH_STENCIL) != 0
+    if want_ds {
+        // Upcoming `DEPTH_STENCIL_ATTACHMENT` overwrites both depth and stencil.
+        c.fbo_depth.valid = false
+        c.fbo_stencil.valid = false
+        c.fbo_attached_mask &= ~(FBO_MASK_DEPTH | FBO_MASK_STENCIL)
+    } else if !want_d && !want_s {
+        if has_any_ds {
+            detach |= FBO_MASK_DEPTH_STENCIL
+            c.fbo_depth = detached
+            c.fbo_stencil = detached
+            c.fbo_depth_stencil = detached
+            c.fbo_attached_mask &= ~(FBO_MASK_DEPTH | FBO_MASK_STENCIL | FBO_MASK_DEPTH_STENCIL)
+            c.stats.fbo_detach_calls += 1
+        }
+    } else if want_d && !want_s {
+        if c.fbo_attached_mask & (FBO_MASK_STENCIL | FBO_MASK_DEPTH_STENCIL) != 0 {
+            detach |= FBO_MASK_STENCIL
+            c.fbo_stencil = detached
+            c.fbo_depth_stencil.valid = false
+            c.fbo_attached_mask &= ~(FBO_MASK_STENCIL | FBO_MASK_DEPTH_STENCIL)
+            c.stats.fbo_detach_calls += 1
+        }
+    } else if want_s && !want_d {
+        if c.fbo_attached_mask & (FBO_MASK_DEPTH | FBO_MASK_DEPTH_STENCIL) != 0 {
+            detach |= FBO_MASK_DEPTH
+            c.fbo_depth = detached
+            c.fbo_depth_stencil.valid = false
+            c.fbo_attached_mask &= ~(FBO_MASK_DEPTH | FBO_MASK_DEPTH_STENCIL)
+            c.stats.fbo_detach_calls += 1
+        }
+    }
+    detach
+}
+
+// ---------------------------------------------------------------- buffers & ranges
+
+pub fn GlStateCache.want_array_buffer(mut c: GlStateCache, buffer: u32) -> bool {
+    if c.array_buf_valid && c.array_buf == buffer {
+        c.stats.array_buf_skipped += 1
+        return false
+    }
+    c.array_buf_valid = true
+    c.array_buf = buffer
+    c.stats.array_buf_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_element_buffer(mut c: GlStateCache, buffer: u32) -> bool {
+    if c.elem_buf_valid && c.elem_buf == buffer {
+        c.stats.elem_buf_skipped += 1
+        return false
+    }
+    c.elem_buf_valid = true
+    c.elem_buf = buffer
+    c.stats.elem_buf_calls += 1
+    true
+}
+
+/// Records an external/copy `glBindBuffer(target, buffer)` mutation into the cache.
+pub fn GlStateCache.note_buffer(mut c: GlStateCache, target: u32, buffer: u32) {
+    if target == bgpu_gl.ARRAY_BUFFER {
+        c.array_buf_valid = true
+        c.array_buf = buffer
+    } else if target == bgpu_gl.ELEMENT_ARRAY_BUFFER {
+        c.elem_buf_valid = true
+        c.elem_buf = buffer
+    }
+}
+
+pub fn GlStateCache.want_buffer_range(mut c: GlStateCache, target: u32, slot: u32, buffer: u32, offset: u32, size: u32) -> bool {
+    let idx = slot.to_u64()
+    if idx >= CACHE_SLOTS {
+        c.stats.buffer_range_calls += 1
+        return true
+    }
+    let next = BufferRangeBinding { valid: true, buffer, offset, size }
+    if target == bgpu_gl.UNIFORM_BUFFER {
+        if c.ubo_range[idx].valid && c.ubo_range[idx] == next {
+            c.stats.buffer_range_skipped += 1
+            return false
+        }
+        c.ubo_range[idx] = next
+        c.stats.buffer_range_calls += 1
+        return true
+    }
+    if target == bgpu_gl.SHADER_STORAGE_BUFFER {
+        if c.ssbo_range[idx].valid && c.ssbo_range[idx] == next {
+            c.stats.buffer_range_skipped += 1
+            return false
+        }
+        c.ssbo_range[idx] = next
+        c.stats.buffer_range_calls += 1
+        return true
+    }
+    c.stats.buffer_range_calls += 1
+    true
+}
+
+// ---------------------------------------------------------------- textures & samplers
+
+pub fn GlStateCache.want_active_texture(mut c: GlStateCache, unit: u32) -> bool {
+    if c.active_tex_valid && c.active_tex == unit {
+        c.stats.active_tex_skipped += 1
+        return false
+    }
+    c.active_tex_valid = true
+    c.active_tex = unit
+    c.stats.active_tex_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_sampler(mut c: GlStateCache, unit: u32, sampler: u32) -> bool {
+    let idx = unit.to_u64()
+    if idx >= CACHE_SLOTS {
+        c.stats.sampler_calls += 1
+        return true
+    }
+    if c.sampler[idx].valid && c.sampler[idx].sampler == sampler {
+        c.stats.sampler_skipped += 1
+        return false
+    }
+    c.sampler[idx] = BoundSampler { valid: true, sampler }
+    c.stats.sampler_calls += 1
+    true
+}
+
+/// Decisions returned by `GlStateCache.prepare_bind_texture` for one `OP_BIND_TEXTURE`.
+@derive(Copy, Eq) pub struct TextureBindPlan {
+    pub need_active: bool = false
+    pub need_bind: bool = false
+    pub need_levels: bool = false
+    pub need_ds_mode: bool = false
+}
+
+/// Evaluates and updates texture unit, bound texture, base/max mip levels, and optional
+/// depth/stencil texture mode in one step so an identical binding skips `glActiveTexture`,
+/// `glBindTexture`, and all `glTexParameteri` calls.
+pub fn GlStateCache.prepare_bind_texture(
+    mut c: GlStateCache,
+    unit: u32,
+    target: u32,
+    name: u32,
+    base_level: u32,
+    max_level: u32,
+    has_ds_mode: bool,
+    ds_mode: u32,
+) -> TextureBindPlan {
+    let idx = unit.to_u64()
+    if idx >= CACHE_SLOTS {
+        let need_active = c.want_active_texture(unit)
+        c.stats.bound_tex_calls += 1
+        c.stats.tex_param_calls += if has_ds_mode { 3 } else { 2 }
+        return TextureBindPlan { need_active, need_bind: true, need_levels: true, need_ds_mode: has_ds_mode }
+    }
+    let cur_tex = c.bound_tex[idx]
+    let need_bind = !(cur_tex.valid && cur_tex.target == target && cur_tex.name == name)
+    let cur_lvl = c.tex_levels[idx]
+    let need_levels = need_bind || !(cur_lvl.valid && cur_lvl.base_level == base_level && cur_lvl.max_level == max_level)
+    let need_ds_mode = has_ds_mode && (need_bind || !(cur_lvl.ds_mode_valid && cur_lvl.ds_mode == ds_mode))
+
+    if !need_bind && !need_levels && !need_ds_mode {
+        c.stats.active_tex_skipped += 1
+        c.stats.bound_tex_skipped += 1
+        c.stats.tex_param_skipped += if has_ds_mode { 3 } else { 2 }
+        return TextureBindPlan {}
+    }
+
+    let need_active = c.want_active_texture(unit)
+    if need_bind {
+        c.bound_tex[idx] = BoundTexture { valid: true, target, name }
+        c.tex_levels[idx] = TextureLevels {}
+        c.stats.bound_tex_calls += 1
+    } else {
+        c.stats.bound_tex_skipped += 1
+    }
+
+    if need_levels {
+        c.tex_levels[idx].valid = true
+        c.tex_levels[idx].base_level = base_level
+        c.tex_levels[idx].max_level = max_level
+        c.stats.tex_param_calls += 2
+        // `glTexParameteri` mutates texture object state; invalidate other units bound to `name`.
+        for other in 0..CACHE_SLOTS {
+            if other != idx && c.bound_tex[other].valid && c.bound_tex[other].name == name { c.tex_levels[other].valid = false }
+        }
+    } else {
+        c.stats.tex_param_skipped += 2
+    }
+
+    if has_ds_mode {
+        if need_ds_mode {
+            c.tex_levels[idx].ds_mode_valid = true
+            c.tex_levels[idx].ds_mode = ds_mode
+            c.stats.tex_param_calls += 1
+            for other in 0..CACHE_SLOTS {
+                if other != idx && c.bound_tex[other].valid && c.bound_tex[other].name == name { c.tex_levels[other].ds_mode_valid = false }
+            }
+        } else {
+            c.stats.tex_param_skipped += 1
+        }
+    }
+
+    TextureBindPlan { need_active, need_bind, need_levels, need_ds_mode }
+}
+
+/// Checks/updates `glBindTexture(target, name)` on whichever texture unit is currently active
+/// (used by copy/upload paths). Returns `false` if the active unit already has `(target, name)` bound.
+pub fn GlStateCache.want_bind_texture_active(mut c: GlStateCache, target: u32, name: u32) -> bool {
+    if c.active_tex_valid && c.active_tex.to_u64() < CACHE_SLOTS {
+        let idx = c.active_tex.to_u64()
+        if c.bound_tex[idx].valid && c.bound_tex[idx].target == target && c.bound_tex[idx].name == name {
+            c.stats.bound_tex_skipped += 1
+            return false
+        }
+        c.bound_tex[idx] = BoundTexture { valid: true, target, name }
+        c.tex_levels[idx] = TextureLevels {}
+        c.stats.bound_tex_calls += 1
+        return true
+    }
+    // Active texture unit is unknown: invalidate all units so subsequent binds cannot mis-hit.
+    c.bound_tex = [BoundTexture {}; 16]
+    c.tex_levels = [TextureLevels {}; 16]
+    c.stats.bound_tex_calls += 1
+    true
+}
+
+// ---------------------------------------------------------------- viewport & scissor
+
+pub fn GlStateCache.want_viewport(mut c: GlStateCache, x: i32, y: i32, w: i32, h: i32) -> bool {
+    if c.viewport.valid && c.viewport.x == x && c.viewport.y == y && c.viewport.w == w && c.viewport.h == h {
+        c.stats.viewport_skipped += 1
+        return false
+    }
+    c.viewport.valid = true
+    c.viewport.x = x
+    c.viewport.y = y
+    c.viewport.w = w
+    c.viewport.h = h
+    c.stats.viewport_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_depth_range(mut c: GlStateCache, min_depth_bits: u32, max_depth_bits: u32) -> bool {
+    if c.viewport.depth_valid && c.viewport.min_depth_bits == min_depth_bits && c.viewport.max_depth_bits == max_depth_bits {
+        c.stats.depth_range_skipped += 1
+        return false
+    }
+    c.viewport.depth_valid = true
+    c.viewport.min_depth_bits = min_depth_bits
+    c.viewport.max_depth_bits = max_depth_bits
+    c.stats.depth_range_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_scissor_rect(mut c: GlStateCache, x: i32, y: i32, w: i32, h: i32) -> bool {
+    if c.scissor.rect_valid && c.scissor.x == x && c.scissor.y == y && c.scissor.w == w && c.scissor.h == h {
+        c.stats.scissor_skipped += 1
+        return false
+    }
+    c.scissor.rect_valid = true
+    c.scissor.x = x
+    c.scissor.y = y
+    c.scissor.w = w
+    c.scissor.h = h
+    c.stats.scissor_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_scissor_enabled(mut c: GlStateCache, enabled: bool) -> bool {
+    if c.scissor.enabled_valid && c.scissor.enabled == enabled {
+        c.stats.scissor_skipped += 1
+        return false
+    }
+    c.scissor.enabled_valid = true
+    c.scissor.enabled = enabled
+    c.stats.scissor_calls += 1
+    true
+}
+
+// ---------------------------------------------------------------- blend & color mask
+
+pub fn GlStateCache.want_color_mask(mut c: GlStateCache, mask: u8) -> bool {
+    let all_match = for i in 0..CACHE_COLOR_TARGETS { if !c.blend[i].color_mask_valid || c.blend[i].color_mask != mask { break false } } else { true }
+    if all_match {
+        c.stats.color_mask_skipped += 1
+        return false
+    }
+    for i in 0..CACHE_COLOR_TARGETS {
+        c.blend[i].color_mask_valid = true
+        c.blend[i].color_mask = mask
+    }
+    c.stats.color_mask_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_color_maski(mut c: GlStateCache, index: u32, mask: u8) -> bool {
+    let idx = index.to_u64()
+    if idx >= CACHE_COLOR_TARGETS {
+        c.stats.color_mask_calls += 1
+        return true
+    }
+    if c.blend[idx].color_mask_valid && c.blend[idx].color_mask == mask {
+        c.stats.color_mask_skipped += 1
+        return false
+    }
+    c.blend[idx].color_mask_valid = true
+    c.blend[idx].color_mask = mask
+    c.stats.color_mask_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_blend_enabled(mut c: GlStateCache, enabled: bool) -> bool {
+    let all_match = for i in 0..CACHE_COLOR_TARGETS { if !c.blend[i].blend_enabled_valid || c.blend[i].blend_enabled != enabled { break false } } else { true }
+    if all_match {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    for i in 0..CACHE_COLOR_TARGETS {
+        c.blend[i].blend_enabled_valid = true
+        c.blend[i].blend_enabled = enabled
+    }
+    c.stats.blend_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_blend_enabledi(mut c: GlStateCache, index: u32, enabled: bool) -> bool {
+    let idx = index.to_u64()
+    if idx >= CACHE_COLOR_TARGETS {
+        c.stats.blend_calls += 1
+        return true
+    }
+    if c.blend[idx].blend_enabled_valid && c.blend[idx].blend_enabled == enabled {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    c.blend[idx].blend_enabled_valid = true
+    c.blend[idx].blend_enabled = enabled
+    c.stats.blend_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_blend_equation(mut c: GlStateCache, color_eq: u32, alpha_eq: u32) -> bool {
+    let all_match = for i in 0..CACHE_COLOR_TARGETS {
+        if !c.blend[i].eq_valid || c.blend[i].color_eq != color_eq || c.blend[i].alpha_eq != alpha_eq { break false }
+    } else { true }
+    if all_match {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    for i in 0..CACHE_COLOR_TARGETS {
+        c.blend[i].eq_valid = true
+        c.blend[i].color_eq = color_eq
+        c.blend[i].alpha_eq = alpha_eq
+    }
+    c.stats.blend_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_blend_equationi(mut c: GlStateCache, index: u32, color_eq: u32, alpha_eq: u32) -> bool {
+    let idx = index.to_u64()
+    if idx >= CACHE_COLOR_TARGETS {
+        c.stats.blend_calls += 1
+        return true
+    }
+    if c.blend[idx].eq_valid && c.blend[idx].color_eq == color_eq && c.blend[idx].alpha_eq == alpha_eq {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    c.blend[idx].eq_valid = true
+    c.blend[idx].color_eq = color_eq
+    c.blend[idx].alpha_eq = alpha_eq
+    c.stats.blend_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_blend_func(mut c: GlStateCache, color_src: u32, color_dst: u32, alpha_src: u32, alpha_dst: u32) -> bool {
+    let all_match = for i in 0..CACHE_COLOR_TARGETS {
+        let b = c.blend[i]
+        if !b.func_valid || b.color_src != color_src || b.color_dst != color_dst || b.alpha_src != alpha_src || b.alpha_dst != alpha_dst { break false }
+    } else { true }
+    if all_match {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    for i in 0..CACHE_COLOR_TARGETS {
+        c.blend[i].func_valid = true
+        c.blend[i].color_src = color_src
+        c.blend[i].color_dst = color_dst
+        c.blend[i].alpha_src = alpha_src
+        c.blend[i].alpha_dst = alpha_dst
+    }
+    c.stats.blend_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_blend_funci(mut c: GlStateCache, index: u32, color_src: u32, color_dst: u32, alpha_src: u32, alpha_dst: u32) -> bool {
+    let idx = index.to_u64()
+    if idx >= CACHE_COLOR_TARGETS {
+        c.stats.blend_calls += 1
+        return true
+    }
+    let b = c.blend[idx]
+    if b.func_valid && b.color_src == color_src && b.color_dst == color_dst && b.alpha_src == alpha_src && b.alpha_dst == alpha_dst {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    c.blend[idx].func_valid = true
+    c.blend[idx].color_src = color_src
+    c.blend[idx].color_dst = color_dst
+    c.blend[idx].alpha_src = alpha_src
+    c.blend[idx].alpha_dst = alpha_dst
+    c.stats.blend_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_blend_color(mut c: GlStateCache, r: u32, g: u32, b: u32, a: u32) -> bool {
+    let next: [u32; 4] = [r, g, b, a]
+    if c.blend_color_valid && c.blend_color == next {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    c.blend_color_valid = true
+    c.blend_color = next
+    c.stats.blend_calls += 1
+    true
+}
+
+// ---------------------------------------------------------------- depth, stencil & raster flags
+
+pub fn GlStateCache.want_depth_test(mut c: GlStateCache, enabled: bool) -> bool {
+    if c.depth.test_valid && c.depth.test_enabled == enabled {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.depth.test_valid = true
+    c.depth.test_enabled = enabled
+    c.stats.depth_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_depth_write(mut c: GlStateCache, mask: u8) -> bool {
+    if c.depth.write_valid && c.depth.write_mask == mask {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.depth.write_valid = true
+    c.depth.write_mask = mask
+    c.stats.depth_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_depth_func(mut c: GlStateCache, func: u32) -> bool {
+    if c.depth.func_valid && c.depth.func == func {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.depth.func_valid = true
+    c.depth.func = func
+    c.stats.depth_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_stencil_test(mut c: GlStateCache, enabled: bool) -> bool {
+    if c.stencil_test_valid && c.stencil_test_enabled == enabled {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.stencil_test_valid = true
+    c.stencil_test_enabled = enabled
+    c.stats.depth_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_stencil_mask_all(mut c: GlStateCache, mask: u32) -> bool {
+    if c.stencil_mask_front_valid && c.stencil_mask_back_valid && c.stencil_mask_front == mask && c.stencil_mask_back == mask {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.stencil_mask_front_valid = true
+    c.stencil_mask_front = mask
+    c.stencil_mask_back_valid = true
+    c.stencil_mask_back = mask
+    c.stats.depth_calls += 1
+    true
+}
+
+pub fn GlStateCache.note_stencil_mask_separate(mut c: GlStateCache, face: u32, mask: u32) {
+    if face == bgpu_gl.FRONT || face == bgpu_gl.FRONT_AND_BACK {
+        c.stencil_mask_front_valid = true
+        c.stencil_mask_front = mask
+    }
+    if face == bgpu_gl.BACK || face == bgpu_gl.FRONT_AND_BACK {
+        c.stencil_mask_back_valid = true
+        c.stencil_mask_back = mask
+    }
+}
+
+pub fn GlStateCache.want_polygon_offset(mut c: GlStateCache, enabled: bool) -> bool {
+    if c.polygon_offset_valid && c.polygon_offset_enabled == enabled {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.polygon_offset_valid = true
+    c.polygon_offset_enabled = enabled
+    c.stats.depth_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_polygon_offset_params(mut c: GlStateCache, slope_bits: u32, units_bits: u32) -> bool {
+    if c.polygon_offset_params_valid && c.polygon_offset_slope_bits == slope_bits && c.polygon_offset_units_bits == units_bits {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.polygon_offset_params_valid = true
+    c.polygon_offset_slope_bits = slope_bits
+    c.polygon_offset_units_bits = units_bits
+    c.stats.depth_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_alpha_to_coverage(mut c: GlStateCache, enabled: bool) -> bool {
+    if c.alpha_to_coverage_valid && c.alpha_to_coverage_enabled == enabled {
+        c.stats.blend_skipped += 1
+        return false
+    }
+    c.alpha_to_coverage_valid = true
+    c.alpha_to_coverage_enabled = enabled
+    c.stats.blend_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_depth_clamp(mut c: GlStateCache, enabled: bool) -> bool {
+    if c.depth_clamp_valid && c.depth_clamp_enabled == enabled {
+        c.stats.depth_skipped += 1
+        return false
+    }
+    c.depth_clamp_valid = true
+    c.depth_clamp_enabled = enabled
+    c.stats.depth_calls += 1
+    true
+}
+
+/// Returns `(enable_mask, disable_mask)` of `GL_CLIP_DISTANCE0..7` bits that changed relative to the cache.
+pub fn GlStateCache.want_clip_distances(mut c: GlStateCache, count: u32) -> (u8, u8) {
+    let clamped = std.num.min(count, 8)
+    let want: u8 = if clamped >= 8 { 0xFFu8 } else { ((1u32 << clamped) - 1).to_u8() }
+    if !c.clip_distances_valid {
+        c.clip_distances_valid = true
+        c.clip_distances_mask = want
+        return (want, ~want)
+    }
+    let old = c.clip_distances_mask
+    c.clip_distances_mask = want
+    (want & ~old, old & ~want)
+}
+
+// ---------------------------------------------------------------- cull & front face
+
+pub fn GlStateCache.want_cull_enabled(mut c: GlStateCache, enabled: bool) -> bool {
+    if c.cull.enabled_valid && c.cull.enabled == enabled {
+        c.stats.cull_skipped += 1
+        return false
+    }
+    c.cull.enabled_valid = true
+    c.cull.enabled = enabled
+    c.stats.cull_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_cull_mode(mut c: GlStateCache, mode: u32) -> bool {
+    if c.cull.mode_valid && c.cull.mode == mode {
+        c.stats.cull_skipped += 1
+        return false
+    }
+    c.cull.mode_valid = true
+    c.cull.mode = mode
+    c.stats.cull_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_front_face(mut c: GlStateCache, front_face: u32) -> bool {
+    if c.cull.front_face_valid && c.cull.front_face == front_face {
+        c.stats.cull_skipped += 1
+        return false
+    }
+    c.cull.front_face_valid = true
+    c.cull.front_face = front_face
+    c.stats.cull_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_polygon_mode(mut c: GlStateCache, polygon_mode: u32) -> bool {
+    if c.cull.polygon_mode_valid && c.cull.polygon_mode == polygon_mode {
+        c.stats.cull_skipped += 1
+        return false
+    }
+    c.cull.polygon_mode_valid = true
+    c.cull.polygon_mode = polygon_mode
+    c.stats.cull_calls += 1
+    true
+}
+
+// ---------------------------------------------------------------- attributes & vertex buffers
+
+pub fn GlStateCache.want_attrib_enabled(mut c: GlStateCache, location: u32, enabled: bool) -> bool {
+    if location >= 32 {
+        c.stats.attrib_calls += 1
+        return true
+    }
+    let bit = 1u32 << location
+    let known = c.attrib_enabled_valid & bit != 0
+    let cur = c.attrib_mask & bit != 0
+    if known && cur == enabled {
+        c.stats.attrib_skipped += 1
+        return false
+    }
+    c.attrib_enabled_valid |= bit
+    if enabled { c.attrib_mask |= bit } else { c.attrib_mask &= ~bit }
+    c.stats.attrib_calls += 1
+    true
+}
+
+/// Bitmask of currently known-enabled vertex attributes not present in `needed_mask`.
+pub fn GlStateCache.stale_attribs(c: GlStateCache, needed_mask: u32) -> u32 { c.attrib_enabled_valid & c.attrib_mask & ~needed_mask }
+
+pub fn GlStateCache.want_vertex_binding_divisor(mut c: GlStateCache, slot: u32, divisor: u32) -> bool {
+    let idx = slot.to_u64()
+    if idx >= CACHE_SLOTS {
+        c.stats.vertex_buf_calls += 1
+        return true
+    }
+    if c.vertex_bufs[idx].divisor_valid && c.vertex_bufs[idx].divisor == divisor {
+        c.stats.vertex_buf_skipped += 1
+        return false
+    }
+    c.vertex_bufs[idx].divisor_valid = true
+    c.vertex_bufs[idx].divisor = divisor
+    c.stats.vertex_buf_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_vertex_buffer(mut c: GlStateCache, slot: u32, buffer: u32, offset: u32, stride: u32) -> bool {
+    let idx = slot.to_u64()
+    if idx >= CACHE_SLOTS {
+        c.stats.vertex_buf_calls += 1
+        return true
+    }
+    let cur = c.vertex_bufs[idx]
+    if cur.valid && cur.buffer == buffer && cur.offset == offset && cur.stride == stride {
+        c.stats.vertex_buf_skipped += 1
+        return false
+    }
+    c.vertex_bufs[idx].valid = true
+    c.vertex_bufs[idx].buffer = buffer
+    c.vertex_bufs[idx].offset = offset
+    c.vertex_bufs[idx].stride = stride
+    c.stats.vertex_buf_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_attrib_format(mut c: GlStateCache, location: u32, is_int: bool, offset: u32, components: u32, format: u32, slot: u32) -> bool {
+    let idx = location.to_u64()
+    if idx >= CACHE_SLOTS {
+        c.stats.attrib_calls += 1
+        return true
+    }
+    let next = AttribFormatBinding { valid: true, is_int, offset, components, format, slot }
+    if c.attrib_formats[idx].valid && c.attrib_formats[idx] == next {
+        c.stats.attrib_skipped += 1
+        return false
+    }
+    c.attrib_formats[idx] = next
+    c.attrib_buffers[idx].ptr_valid = false
+    c.stats.attrib_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_attrib_buffer_ptr(mut c: GlStateCache, location: u32, is_int: bool, offset: u32, components: u32, format: u32, buffer: u32, stride: u32) -> bool {
+    let idx = location.to_u64()
+    if idx >= CACHE_SLOTS {
+        c.stats.attrib_calls += 1
+        return true
+    }
+    let cur = c.attrib_buffers[idx]
+    if cur.ptr_valid && cur.is_int == is_int && cur.offset == offset && cur.components == components && cur.format == format && cur.buffer == buffer && cur.stride == stride {
+        c.stats.attrib_skipped += 1
+        return false
+    }
+    c.attrib_buffers[idx].ptr_valid = true
+    c.attrib_buffers[idx].is_int = is_int
+    c.attrib_buffers[idx].offset = offset
+    c.attrib_buffers[idx].components = components
+    c.attrib_buffers[idx].format = format
+    c.attrib_buffers[idx].buffer = buffer
+    c.attrib_buffers[idx].stride = stride
+    c.attrib_formats[idx].valid = false
+    c.stats.attrib_calls += 1
+    true
+}
+
+pub fn GlStateCache.want_attrib_buffer_divisor(mut c: GlStateCache, location: u32, divisor: u32) -> bool {
+    let idx = location.to_u64()
+    if idx >= CACHE_SLOTS {
+        c.stats.attrib_calls += 1
+        return true
+    }
+    if c.attrib_buffers[idx].divisor_valid && c.attrib_buffers[idx].divisor == divisor {
+        c.stats.attrib_skipped += 1
+        return false
+    }
+    c.attrib_buffers[idx].divisor_valid = true
+    c.attrib_buffers[idx].divisor = divisor
+    c.stats.attrib_calls += 1
+    true
+}
+
+/// Invalidates cached vertex attribute pointer/format for `location` (e.g., after `OP_BUFFER_BARRIER`).
+pub fn GlStateCache.invalidate_attrib_slot(mut c: GlStateCache, location: u32) {
+    let idx = location.to_u64()
+    if idx < CACHE_SLOTS {
+        c.attrib_formats[idx].valid = false
+        c.attrib_buffers[idx].ptr_valid = false
+    }
+}
+
+/// Configuration for headless replay of recorded GLES command buffers through `GlStateCache`.
+@derive(Copy, Eq) pub struct ReplayConfig {
+    pub main_vao: u32 = 1
+    pub draw_fbo: u32 = 10
+    pub copy_fbo: u32 = 11
+    pub max_color_attachments: u32 = 8
+    pub has_ds_mode: bool = true
+    pub clips_depth: bool = false
+    pub draws_lines: bool = false
+    pub has_clip_distances: bool = false
+}
+
+/// Headless pure-Blood replay of a `Recorded` command buffer through `Walk` + `GlStateCache`
+/// matching `Queue.run` / `Queue.step` / `Queue.move_data`, without requiring a live GL context.
+pub fn replay_recorded_cache(mut w: Walk, r: Recorded, config: ReplayConfig) {
+    if !r.commands.is_empty() {
+        if config.main_vao != 0 { let _ = w.cache.want_vao(config.main_vao) }
+        let _ = w.cache.want_polygon_offset(false)
+        let _ = w.cache.want_alpha_to_coverage(false)
+        if config.has_clip_distances { let _ = w.cache.want_clip_distances(0) }
+    }
+    let i = 0u64
+    let n = r.commands.len()
+    while i < n {
+        let c = r.commands[i]
+        w.length = 1
+        match c.op & 0xFF {
+            OP_BIND_BUFFER => { let _ = w.cache.want_buffer_range(c.a, c.with8(), c.b, c.c, c.d) }
+            OP_BIND_SAMPLER => { let _ = w.cache.want_sampler(c.with8(), c.a) }
+            OP_BIND_TEXTURE => {
+                let aspects = c.with16()
+                let has_ds = (aspects == bgpu_hal.FormatAspects.DEPTH.to_u32() || aspects == bgpu_hal.FormatAspects.STENCIL.to_u32()) && config.has_ds_mode
+                let ds_mode = if aspects == bgpu_hal.FormatAspects.DEPTH.to_u32() { bgpu_gl.DEPTH_COMPONENT } else { bgpu_gl.STENCIL_INDEX }
+                let _ = w.cache.prepare_bind_texture(c.with8(), c.b, c.a, c.c, c.d, has_ds, ds_mode)
+            }
+            OP_SET_VERTEX_BUFFER => {
+                let _ = w.cache.want_vertex_binding_divisor(c.with8(), c.with16())
+                let _ = w.cache.want_vertex_buffer(c.with8(), c.a, c.b, c.c)
+            }
+            OP_SET_INDEX_BUFFER => {
+                let _ = w.cache.want_element_buffer(c.a)
+                w.index_buffer = c.a
+            }
+            OP_SET_PROGRAM => {
+                let _ = w.cache.want_program(c.a)
+                if c.c != 0 {
+                    let stale = w.cache.stale_attribs(c.b)
+                    while stale != 0 {
+                        let loc = stale.trailing_zeros()
+                        stale &= stale - 1
+                        let _ = w.cache.want_attrib_enabled(loc, false)
+                    }
+                }
+            }
+            OP_SET_VIEWPORT => {
+                let _ = w.cache.want_viewport(c.a.to_i32(), c.b.to_i32(), c.c.to_i32(), c.d.to_i32())
+                let _ = w.cache.want_depth_range(c.e, c.f)
+            }
+            OP_SET_SCISSOR => {
+                let _ = w.cache.want_scissor_rect(c.a.to_i32(), c.b.to_i32(), c.c.to_i32(), c.d.to_i32())
+                let _ = w.cache.want_scissor_enabled(true)
+            }
+            OP_RESET_FRAMEBUFFER => {
+                let flags = c.with8()
+                let is_default = flags & RESET_FBO_DEFAULT != 0
+                let is_external = flags & RESET_FBO_EXTERNAL != 0
+                if is_default {
+                    let _ = w.cache.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, 0)
+                } else if !is_external {
+                    let _ = w.cache.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, config.draw_fbo)
+                    let _ = w.cache.take_stale_fbo_detach_mask(c.a, config.max_color_attachments)
+                }
+                let _ = w.cache.want_color_mask(0xF)
+                let _ = w.cache.want_depth_write(1)
+                let _ = w.cache.want_stencil_mask_all(0xFFFF_FFFF)
+            }
+            OP_BIND_ATTACHMENT => {
+                let kind = c.with16()
+                if kind == KIND_FRAMEBUFFER {
+                    let _ = w.cache.want_framebuffer(bgpu_gl.FRAMEBUFFER, c.b)
+                } else if !(kind == KIND_TEXTURE && c.e > 1) {
+                    let key = FboAttachment {
+                        valid: true, kind, target: c.a >> 16, name: c.b, level: c.c.to_i32(), layer: c.d, slice: c.f, samples: c.with8(),
+                    }
+                    let _ = w.cache.want_fbo_attachment(c.a & 0xFFFF, key)
+                }
+            }
+            OP_RESOLVE => {
+                let _ = w.cache.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, config.draw_fbo)
+                let _ = w.cache.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, config.copy_fbo)
+                let _ = w.cache.want_scissor_enabled(false)
+                let _ = w.cache.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, 0)
+                let _ = w.cache.want_framebuffer(bgpu_gl.DRAW_FRAMEBUFFER, config.draw_fbo)
+            }
+            OP_SET_DRAW_BUFFERS => {
+                w.draw_buffers = c.a
+                let _ = w.cache.want_draw_buffers(c.a)
+            }
+            OP_SET_STENCIL_OPS => w.cache.note_stencil_mask_separate(c.a, c.b),
+            OP_SET_DEPTH => {
+                let _ = w.cache.want_depth_func(c.a)
+                let _ = w.cache.want_depth_write(c.b.to_u8())
+            }
+            OP_SET_DEPTH_BIAS => {
+                let slope = f32.from_bits(c.b)
+                let on = c.a != 0 || slope != 0.0
+                let _ = w.cache.want_polygon_offset(on)
+                if on { let _ = w.cache.want_polygon_offset_params(c.b, c.a) }
+            }
+            OP_SET_TESTS => {
+                let _ = w.cache.want_depth_test(c.with8() & bgpu_hal.FormatAspects.DEPTH.to_u32() != 0)
+                let _ = w.cache.want_stencil_test(c.with8() & bgpu_hal.FormatAspects.STENCIL.to_u32() != 0)
+            }
+            OP_SET_ALPHA_TO_COVERAGE => { let _ = w.cache.want_alpha_to_coverage(c.with8() != 0) }
+            OP_SET_ATTRIBUTE_FORMAT => {
+                let loc = c.with8()
+                let is_int = c.with16() != 0
+                if w.cache.want_attrib_format(loc, is_int, c.a, c.b, c.c, c.d) { let _ = w.cache.want_array_buffer(0) }
+                let _ = w.cache.want_attrib_enabled(loc, true)
+            }
+            OP_SET_ATTRIBUTE_BUFFER => {
+                let loc = c.with8()
+                let is_int = c.with16() != 0
+                if w.cache.want_attrib_buffer_ptr(loc, is_int, c.a, c.b, c.c, c.d, c.e) { let _ = w.cache.want_array_buffer(c.d) }
+                let _ = w.cache.want_attrib_enabled(loc, true)
+                let _ = w.cache.want_attrib_buffer_divisor(loc, c.f)
+            }
+            OP_UNSET_ATTRIBUTE => { let _ = w.cache.want_attrib_enabled(c.a, false) }
+            OP_SET_PRIMITIVE => {
+                let _ = w.cache.want_front_face(c.a)
+                let cull_on = c.b != 0
+                let _ = w.cache.want_cull_enabled(cull_on)
+                if cull_on { let _ = w.cache.want_cull_mode(c.b) }
+                if config.clips_depth { let _ = w.cache.want_depth_clamp(c.c != 0) }
+                if config.draws_lines { let _ = w.cache.want_polygon_mode(c.d) }
+            }
+            OP_SET_BLEND_CONSTANT => { let _ = w.cache.want_blend_color(c.a, c.b, c.c, c.d) }
+            OP_SET_COLOR_TARGET => {
+                let mask = c.with8()
+                let red = gl_bool(mask & bgpu_types.ColorWrites.RED != 0)
+                let green = gl_bool(mask & bgpu_types.ColorWrites.GREEN != 0)
+                let blue = gl_bool(mask & bgpu_types.ColorWrites.BLUE != 0)
+                let alpha = gl_bool(mask & bgpu_types.ColorWrites.ALPHA != 0)
+                let mask_bits: u8 = red | (green << 1) | (blue << 2) | (alpha << 3)
+                let blends = c.with16() & 1 != 0
+                let index = c.op >> 24
+                if c.with16() & 2 != 0 {
+                    let _ = w.cache.want_color_maski(index, mask_bits)
+                    let _ = w.cache.want_blend_enabledi(index, blends)
+                    if blends {
+                        let _ = w.cache.want_blend_equationi(index, c.a, c.b)
+                        let _ = w.cache.want_blend_funci(index, c.c, c.d, c.e, c.f)
+                    }
+                } else {
+                    let _ = w.cache.want_color_mask(mask_bits)
+                    let _ = w.cache.want_blend_enabled(blends)
+                    if blends {
+                        let _ = w.cache.want_blend_equation(c.a, c.b)
+                        let _ = w.cache.want_blend_func(c.c, c.d, c.e, c.f)
+                    }
+                }
+            }
+            OP_SET_CLIP_DISTANCES => { let _ = w.cache.want_clip_distances(c.b) }
+            OP_BUFFER_BARRIER => {
+                let uses = c.b.to_u16()
+                if uses & bgpu_types.BufferUses.VERTEX != 0 {
+                    w.cache.note_buffer(bgpu_gl.ARRAY_BUFFER, c.a)
+                    w.cache.invalidate_attrib_slot(0)
+                }
+                if uses & bgpu_types.BufferUses.INDEX != 0 { w.cache.note_buffer(bgpu_gl.ELEMENT_ARRAY_BUFFER, c.a) }
+            }
+            OP_CLEAR_BUFFER => {
+                let raw = c.a.to_u64() | (c.b.to_u64() << 32)
+                if !is_emulated(raw) { w.cache.note_buffer(buffer_target(raw), raw.to_u32()) }
+            }
+            OP_COPY_BUFFER => {
+                if w.index_buffer != 0 { let _ = w.cache.want_element_buffer(w.index_buffer) }
+            }
+            OP_COPY_QUERIES => {
+                let raw = c.c.to_u64() | (c.d.to_u64() << 32)
+                if !is_emulated(raw) { w.cache.note_buffer(buffer_target(raw), raw.to_u32()) }
+            }
+            OP_COPY_TEXTURE => {
+                w.length = 2
+                let _ = w.cache.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, config.copy_fbo)
+                let _ = w.cache.want_bind_texture_active(c.c >> 16, c.b)
+            }
+            OP_BUFFER_TO_TEXTURE => {
+                w.length = 2
+                let _ = w.cache.want_bind_texture_active(c.d, c.c)
+            }
+            OP_TEXTURE_TO_BUFFER => {
+                w.length = 2
+                let _ = w.cache.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, config.copy_fbo)
+            }
+            _ => (),
+        }
+        i += w.length
+    }
+}

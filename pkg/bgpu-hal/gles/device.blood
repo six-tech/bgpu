@@ -55,7 +55,7 @@ fn Adapter.open(a: Adapter, features: bgpu_types.Features) -> bgpu_hal.OpenDevic
     let fences: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<FenceState>>> = std.sync.Shared.new_mutex(bgpu_hal.Slab.new<FenceState>())
     let recorded: std.sync.Shared<std.sync.Mutex<bgpu_hal.Slab<Recorded>>> = std.sync.Shared.new_mutex(bgpu_hal.Slab.new<Recorded>())
     let queue = Queue {
-        common: c.to_owned(), features, draw_fbo, copy_fbo, zero_buffer, clear_program,
+        common: c.to_owned(), features, main_vao, draw_fbo, copy_fbo, zero_buffer, clear_program,
         clips_depth: bgpu_hal.vulkan.has(features, bgpu_types.Features.DEPTH_CLIP_CONTROL), draws_lines: bgpu_hal.vulkan.has(features, bgpu_types.Features.POLYGON_MODE_LINE),
         maps: maps.share(), fences: fences.share(), recorded: recorded.share(),
     }

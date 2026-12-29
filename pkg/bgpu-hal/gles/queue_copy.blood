@@ -13,25 +13,25 @@ priv fn Queue.emulated_bytes(q: Queue, raw: u64) -> bgpu_vk.Ptr {
 fn Queue.move_data(q: Queue, mut w: Walk, r: Recorded, i: u64) needs { bgpu_hal.Gpu, std.Log } {
     let c = r.commands[i]
     match c.op & 0xFF {
-        OP_CLEAR_BUFFER => q.clear_buffer(whole(c.a, c.b), c.c, c.d),
-        OP_COPY_BUFFER => q.copy_buffer(w, whole(c.a, c.b), whole(c.c, c.d), c),
+        OP_CLEAR_BUFFER => q.clear_buffer(mut w, whole(c.a, c.b), c.c, c.d),
+        OP_COPY_BUFFER => q.copy_buffer(mut w, whole(c.a, c.b), whole(c.c, c.d), c),
         OP_COPY_QUERIES => {
             let names: [u32] = r.queries
-            q.copy_queries(names[c.a.to_u64()..c.b.to_u64()], whole(c.c, c.d), c.e)
+            q.copy_queries(mut w, names[c.a.to_u64()..c.b.to_u64()], whole(c.c, c.d), c.e)
         }
         _ => {
             w.length = 2
             let more = r.commands[i + 1]
             match c.op & 0xFF {
-                OP_COPY_TEXTURE => q.copy_texture(c, more),
-                OP_BUFFER_TO_TEXTURE => if c.with8() != 0 { q.upload_compressed(c, more) } else { q.upload(c, more) },
-                _ => q.download(c, more),
+                OP_COPY_TEXTURE => q.copy_texture(mut w, c, more),
+                OP_BUFFER_TO_TEXTURE => if c.with8() != 0 { q.upload_compressed(mut w, c, more) } else { q.upload(mut w, c, more) },
+                _ => q.download(mut w, c, more),
             }
         }
     }
 }
 
-priv fn Queue.clear_buffer(q: Queue, raw: u64, start: u32, end: u32) needs { bgpu_hal.Gpu } {
+priv fn Queue.clear_buffer(q: Queue, mut w: Walk, raw: u64, start: u32, end: u32) needs { bgpu_hal.Gpu } {
     if is_emulated(raw) {
         q.emulated_bytes(raw).add(start.to_u64()).fill(0, (end - start).to_u64())
         return
@@ -39,6 +39,7 @@ priv fn Queue.clear_buffer(q: Queue, raw: u64, start: u32, end: u32) needs { bgp
     let g = q.common.calls()
     let target = buffer_target(raw)
     g.bind_buffer(bgpu_gl.COPY_READ_BUFFER, q.zero_buffer)
+    w.cache.note_buffer(target, raw.to_u32())
     g.bind_buffer(target, raw.to_u32())
     let at = start.to_u64()
     while at < end.to_u64() {
@@ -48,7 +49,7 @@ priv fn Queue.clear_buffer(q: Queue, raw: u64, start: u32, end: u32) needs { bgp
     }
 }
 
-priv fn Queue.copy_buffer(q: Queue, w: Walk, src: u64, dst: u64, c: Command) needs { bgpu_hal.Gpu } {
+priv fn Queue.copy_buffer(q: Queue, mut w: Walk, src: u64, dst: u64, c: Command) needs { bgpu_hal.Gpu } {
     let g = q.common.calls()
     let (from_, to, size) = (c.e.to_u64(), c.f.to_u64(), c.g.to_u64())
     let read = bgpu_gl.COPY_READ_BUFFER
@@ -69,7 +70,7 @@ priv fn Queue.copy_buffer(q: Queue, w: Walk, src: u64, dst: u64, c: Command) nee
     g.bind_buffer(read, 0)
     g.bind_buffer(write, 0)
     // Copies are outside of passes, but an index buffer set before one stays set.
-    if w.index_buffer != 0 { g.bind_buffer(bgpu_gl.ELEMENT_ARRAY_BUFFER, w.index_buffer) }
+    if w.index_buffer != 0 && w.cache.want_element_buffer(w.index_buffer) { g.bind_buffer(bgpu_gl.ELEMENT_ARRAY_BUFFER, w.index_buffer) }
 }
 
 /// Attaches one picture of a texture to the framebuffer that copies read from.
@@ -83,13 +84,13 @@ priv fn Queue.read_from(q: Queue, name: u32, target: u32, level: u32, z: u32) ne
     }
 }
 
-priv fn Queue.copy_texture(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu } {
+priv fn Queue.copy_texture(q: Queue, mut w: Walk, c: Command, m: Command) needs { bgpu_hal.Gpu } {
     let g = q.common.calls()
     let (src_target, dst_target) = (c.c & 0xFFFF, c.c >> 16)
     let level = c.with16().to_i32()
     let (width, height) = (m.c.to_i32(), m.d.to_i32())
-    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo)
-    g.bind_texture(dst_target, c.b)
+    if w.cache.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo) { g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo) }
+    if w.cache.want_bind_texture_active(dst_target, c.b) { g.bind_texture(dst_target, c.b) }
     // A framebuffer has one picture at a time.
     for z in 0..m.e {
         q.read_from(c.a, src_target, c.with8(), c.f + z)
@@ -108,10 +109,10 @@ priv fn Queue.bind_source(q: Queue, target: u32, raw: u64, offset: u32) -> bgpu_
     offset_ptr(offset)
 }
 
-priv fn Queue.upload(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu } {
+priv fn Queue.upload(q: Queue, mut w: Walk, c: Command, m: Command) needs { bgpu_hal.Gpu } {
     let g = q.common.calls()
     let level = c.with16().to_i32()
-    g.bind_texture(c.d, c.c)
+    if w.cache.want_bind_texture_active(c.d, c.c) { g.bind_texture(c.d, c.c) }
     g.pixel_storei(bgpu_gl.UNPACK_ROW_LENGTH, m.op.to_i32())
     g.pixel_storei(bgpu_gl.UNPACK_IMAGE_HEIGHT, m.a.to_i32())
     let data = q.bind_source(bgpu_gl.PIXEL_UNPACK_BUFFER, whole(c.a, c.b), c.e)
@@ -126,7 +127,7 @@ priv fn Queue.upload(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu } {
 }
 
 /// OpenGL takes compressed data only without gaps. With some between its rows, each row of blocks goes by itself.
-priv fn Queue.upload_compressed(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu } {
+priv fn Queue.upload_compressed(q: Queue, mut w: Walk, c: Command, m: Command) needs { bgpu_hal.Gpu } {
     let g = q.common.calls()
     let (block_width, block_height, block_size) = (c.g & 0xFF, (c.g >> 8) & 0xFF, c.g >> 16)
     let (width, height, depth) = (m.e, m.f, m.g)
@@ -134,7 +135,7 @@ priv fn Queue.upload_compressed(q: Queue, c: Command, m: Command) needs { bgpu_h
     let own_rows = (height + block_height - 1) / block_height
     let row = if m.op == 0 { tight_row } else { m.op }
     let rows = if m.a == 0 { own_rows } else { m.a }
-    g.bind_texture(c.d, c.c)
+    if w.cache.want_bind_texture_active(c.d, c.c) { g.bind_texture(c.d, c.c) }
     g.pixel_storei(bgpu_gl.UNPACK_ROW_LENGTH, 0)
     g.pixel_storei(bgpu_gl.UNPACK_IMAGE_HEIGHT, 0)
     let data = q.bind_source(bgpu_gl.PIXEL_UNPACK_BUFFER, whole(c.a, c.b), c.e)
@@ -164,7 +165,7 @@ priv fn Queue.upload_blocks(q: Queue, c: Command, m: Command, top: u32, height: 
     }
 }
 
-priv fn Queue.download(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu, std.Log } {
+priv fn Queue.download(q: Queue, mut w: Walk, c: Command, m: Command) needs { bgpu_hal.Gpu, std.Log } {
     let g = q.common.calls()
     let block_size = c.with8()
     if block_size == 0 {
@@ -174,7 +175,7 @@ priv fn Queue.download(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu, s
     let raw = whole(c.a, c.b)
     let row = c.g
     let rows = m.op
-    g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo)
+    if w.cache.want_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo) { g.bind_framebuffer(bgpu_gl.READ_FRAMEBUFFER, q.copy_fbo) }
     g.pixel_storei(bgpu_gl.PACK_ROW_LENGTH, row.to_i32())
     let data = q.bind_source(bgpu_gl.PIXEL_PACK_BUFFER, raw, c.e)
     for z in 0..m.f {
@@ -186,7 +187,7 @@ priv fn Queue.download(q: Queue, c: Command, m: Command) needs { bgpu_hal.Gpu, s
 }
 
 /// The results of queries take 8 bytes each. They go through a buffer of their own, for the CPU may not write to the caller's.
-priv fn Queue.copy_queries(q: Queue, names: [u32], raw: u64, offset: u32) needs { bgpu_hal.Gpu } {
+priv fn Queue.copy_queries(q: Queue, mut w: Walk, names: [u32], raw: u64, offset: u32) needs { bgpu_hal.Gpu } {
     let c = q.base()
     let bytes = names.len() * bgpu_hal.QUERY_SIZE
     let between = c.gl.new_buffer()
@@ -211,6 +212,7 @@ priv fn Queue.copy_queries(q: Queue, names: [u32], raw: u64, offset: u32) needs 
         bgpu_gl.keep(results)
     }
     let target = buffer_target(raw)
+    w.cache.note_buffer(target, raw.to_u32())
     c.gl.bind_buffer(target, raw.to_u32())
     c.gl.copy_buffer_sub_data(from_, target, 0, offset.to_i64(), bytes.to_i64())
     c.gl.bind_buffer(from_, 0)
