@@ -169,14 +169,14 @@ fn State.shown_use(s: State, i: u32) -> TextureUse {
 }
 
 /// Gives the texture that was acquired back without showing it.
-pub fn Surface.discard(s: Surface) needs { bgpu_hal.Gpu, std.Log } {
+pub fn Surface.discard(s: Surface) needs { bgpu_hal.Gpu } {
     std.sync.Shared.with_mutex(s.locked, |mut x: SurfaceState| {
         if x.device.len_linear() == 0 { return }
         if move try { x.discard()? } is .Err(e) { x.report(move e, "Surface::discard_texture") }
     })
 }
 
-priv fn SurfaceState.discard(mut x: SurfaceState) needs { bgpu_hal.Gpu, std.Log } fails { SurfaceError } {
+priv fn SurfaceState.discard(mut x: SurfaceState) needs { bgpu_hal.Gpu } fails { SurfaceError } {
     let taken = std.sync.Shared.with_mutex(x.device[0].locked, |mut l: Locked| -> (Option<bgpu_hal.SurfaceTexture>, bgpu_hal.Backend) {
         if !l.state[0].valid { fail SurfaceError.Device(.Lost) }
         let .Some(i) = x.acquired else { fail SurfaceError.NothingToPresent }

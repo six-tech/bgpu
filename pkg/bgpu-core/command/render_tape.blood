@@ -97,7 +97,7 @@ fn RenderRecorder.push(mut r: RenderRecorder, l: DeviceLink, c: RenderCommand) {
 
 /// Notes the pipeline, and says whether it is already set.
 @inline(always)
-fn RenderRecorder.is_pipeline_set(mut r: RenderRecorder, id: RenderPipelineId) -> bool { r.pipeline.is_set(true, id.at, false) }
+fn RenderRecorder.is_pipeline_set(mut r: RenderRecorder, id: RenderPipelineId) -> bool { r.pipeline.is_set(.Some(id.at), false) }
 
 @inline(always)
 fn RenderRecorder.set_pipeline(mut r: RenderRecorder, l: DeviceLink, id: RenderPipelineId) {

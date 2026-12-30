@@ -114,7 +114,7 @@ pub fn Device.add_raw_buffer(_d: Device, _buffer: Buffer) {}
 pub fn Device.map_buffer(d: Device, buffer: Buffer, range: MemoryRange) -> BufferMapping needs { Gpu, std.Log } fails { DeviceError } {
     match d.backend {
         .Noop => d.noop[0].map_buffer(buffer, range),
-        .Vulkan => d.vulkan[0].map_buffer(buffer, range)?,
+        .Vulkan => d.vulkan[0].map_buffer(buffer, range),
         .Dx12 => d.dx12[0].map_buffer(buffer, range)?,
         .Gles => d.gles[0].map_buffer(buffer, range)?,
         .Metal => d.metal[0].map_buffer(buffer, range)?,

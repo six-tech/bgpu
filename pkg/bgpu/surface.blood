@@ -92,7 +92,7 @@ pub fn SurfaceTexture.present(move t: SurfaceTexture, s: Surface, d: Device, dam
 const NO_DAMAGE: [bgpu_types.Rect; 0] = []
 
 /// Gives the texture back without showing it.
-pub fn SurfaceTexture.discard(move t: SurfaceTexture, s: Surface, d: Device) needs { Gpu, std.Log } {
+pub fn SurfaceTexture.discard(move t: SurfaceTexture, s: Surface, d: Device) needs { Gpu } {
     let SurfaceTexture { texture, .. } = move t
     d.core.drop_texture_and_views(texture.id)
     s.core.discard()

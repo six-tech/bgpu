@@ -137,10 +137,12 @@ fn ViewDescriptor.to_rtv(v: ViewDescriptor) -> bgpu_d3d12.D3D12_RENDER_TARGET_VI
     d
 }
 
-fn ViewDescriptor.to_dsv(v: ViewDescriptor, depth_read_only: bool, stencil_read_only: bool) -> bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC {
+@derive(Copy) struct DsvReadOnly { depth: bool = false, stencil: bool = false }
+
+fn ViewDescriptor.to_dsv(v: ViewDescriptor, read_only: DsvReadOnly) -> bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC {
     let d = bgpu_d3d12.D3D12_DEPTH_STENCIL_VIEW_DESC { format: v.rtv_dsv_format }
-    if depth_read_only && v.aspects & bgpu_hal.FormatAspects.DEPTH != 0 { d.flags = d.flags.or(bgpu_d3d12.D3D12_DSV_FLAG_READ_ONLY_DEPTH) }
-    if stencil_read_only && v.aspects & bgpu_hal.FormatAspects.STENCIL != 0 { d.flags = d.flags.or(bgpu_d3d12.D3D12_DSV_FLAG_READ_ONLY_STENCIL) }
+    if read_only.depth && v.aspects & bgpu_hal.FormatAspects.DEPTH != 0 { d.flags = d.flags.or(bgpu_d3d12.D3D12_DSV_FLAG_READ_ONLY_DEPTH) }
+    if read_only.stencil && v.aspects & bgpu_hal.FormatAspects.STENCIL != 0 { d.flags = d.flags.or(bgpu_d3d12.D3D12_DSV_FLAG_READ_ONLY_STENCIL) }
     let mip_slice = v.mip_level_base
     match v.dimension {
         .D1 => {

@@ -113,7 +113,7 @@ priv fn RayTracingPass.push(mut p: RayTracingPass, c: RayCommand) {
 
 @inline(always)
 pub fn RayTracingPass.set_pipeline(mut p: RayTracingPass, pipeline: RayTracingPipelineId) {
-    let is_set = p.pipeline.is_set(true, pipeline.at, false)
+    let is_set = p.pipeline.is_set(.Some(pipeline.at), false)
     if !p.takes(.SetPipelineRayTracing, "RayTracingPass::set_pipeline") || is_set { return }
     let name = p.tape.more.name(pipeline.at, p.link.tag)
     p.push(.SetPipeline(name))

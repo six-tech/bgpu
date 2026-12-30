@@ -68,8 +68,7 @@ fn ProgramCache.delete_left(p: ProgramCache, c: Common) needs { bgpu_hal.Gpu } {
 
 /// The place of a program, its words, and its binary key, counted once more.
 priv fn ProgramCache.find(mut p: ProgramCache, key: Vec<u8>) -> Option<(u32, Vec<u32>, Option<[u8; 16]>)> {
-    let .Some(at) = p.places.get_view(key) else { return .None }
-    let place: u32 = at.to_owned()
+    let .Some(place) = p.places.get_view(key) else { return .None }
     let .Some(old) = p.programs.remove(place) else { return .None }
     let Program { words, key: own, binary_key, refs } = old
     let copy = words.clone()

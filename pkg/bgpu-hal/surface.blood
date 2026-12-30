@@ -94,7 +94,7 @@ pub fn Surface.acquire_texture(s: Surface, timeout: Option<std.time.Duration>, f
 }
 
 /// Gives back an acquired texture without showing it.
-pub fn Surface.discard_texture(s: Surface, texture: SurfaceTexture) needs { Gpu, std.Log } {
+pub fn Surface.discard_texture(s: Surface, texture: SurfaceTexture) needs { Gpu } {
     match s.backend {
         .Noop => (),
         .Vulkan => s.vulkan[0].discard_texture(texture),

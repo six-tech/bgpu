@@ -33,17 +33,19 @@ pub linear struct ComputePass {
 
 /// Notes what is set now, and says whether it already was. Dynamic offsets may be others each time.
 @inline(always)
-fn LastSet.is_set(mut l: LastSet, is_some: bool, at: Ref, has_offsets: bool) -> bool {
-    let is_set = l.is_known && !has_offsets && l.is_some == is_some && l.at.index == at.index && l.at.epoch == at.epoch && l.at.device == at.device
+fn LastSet.is_set(mut l: LastSet, at: Option<Ref>, has_offsets: bool) -> bool {
+    let is_some = at is .Some
+    let ref_ = at ?? Ref {}
+    let is_set = l.is_known && !has_offsets && l.is_some == is_some && l.at.index == ref_.index && l.at.epoch == ref_.epoch && l.at.device == ref_.device
     l.is_known = !has_offsets
     l.is_some = is_some
-    l.at = at
+    l.at = ref_
     is_set
 }
 
 @inline(always)
 fn LastSet.is_group_set(mut l: LastSet, group: Option<BindGroupId>, has_offsets: bool) -> bool {
-    if group is .Some(g) { l.is_set(true, g.at, has_offsets) } else { l.is_set(false, Ref {}, has_offsets) }
+    if group is .Some(g) { l.is_set(.Some(g.at), has_offsets) } else { l.is_set(.None, has_offsets) }
 }
 
 pub fn CommandEncoder.begin_compute_pass(mut e: CommandEncoder, desc: ComputePassDescriptor) -> ComputePass {
@@ -102,7 +104,7 @@ priv fn ComputePass.push(mut p: ComputePass, c: ComputeCommand) {
 
 @inline(always)
 pub fn ComputePass.set_pipeline(mut p: ComputePass, pipeline: ComputePipelineId) {
-    let is_set = p.pipeline.is_set(true, pipeline.at, false)
+    let is_set = p.pipeline.is_set(.Some(pipeline.at), false)
     if !p.takes(.SetPipelineCompute, "ComputePass::set_pipeline") || is_set { return }
     let name = p.tape.more.name(pipeline.at, p.link.tag)
     p.push(.SetPipeline(name))

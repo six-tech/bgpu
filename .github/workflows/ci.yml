@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: 0.0.22
-  BLOOD_SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+  BLOOD_VERSION: 0.0.28
+  BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
   WGPU_REV: 33b2d00cee3e58fe2b210d24bb84b57aae3c8036
 
 jobs:
@@ -82,7 +82,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     env:
-      BLOOD_SHA256: 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff
+      BLOOD_SHA256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
     defaults:
       run:
         shell: bash

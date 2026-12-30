@@ -70,7 +70,7 @@ fn Context.set_object_name(c: Context, ty: bgpu_vk.ObjectType, handle: u64, name
     defer bgpu_vk.keep(s)
     s.push(name)
     let info = bgpu_vk.DebugUtilsObjectNameInfoEXT { object_type: ty, object_handle: handle, p_object_name: s.at(0) }
-    let _ = try c.debug_utils.set_debug_utils_object_name(info)
+    let _ = bgpu_vk.Vk.set_debug_utils_object_name_ext(c.debug_utils.set_debug_utils_object_name_fp, c.debug_utils.handle, info)
 }
 
 @inline fn Context.set_label(c: Context, ty: bgpu_vk.ObjectType, handle: u64, label: Option<view str>) needs { bgpu_hal.Gpu } {

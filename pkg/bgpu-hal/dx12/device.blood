@@ -202,7 +202,7 @@ fn Device.create_texture(d: Device, desc: bgpu_hal.TextureDescriptor) -> bgpu_ha
         height: desc.size.height,
         depth_or_array_size: desc.size.depth_or_array_layers.to_u16(),
         mip_levels: desc.mip_level_count.to_u16(),
-        format: map_texture_format_for_resource(desc.format, desc.usage, desc.view_formats.len() > 0, d.c.private_caps.casting_fully_typed_format_supported),
+        format: map_texture_format_for_resource(desc.format, desc.usage, ResourceFormatOptions { has_view_formats: desc.view_formats.len() > 0, can_cast: d.c.private_caps.casting_fully_typed_format_supported }),
         sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC { count: desc.sample_count },
         layout: bgpu_d3d12.D3D12_TEXTURE_LAYOUT_UNKNOWN,
         flags: map_texture_usage_to_resource_flags(desc.usage),
@@ -278,7 +278,7 @@ priv fn Device.make_descriptors(d: Device, mut x: ViewRecord, v: ViewDescriptor,
 priv fn Device.make_dsv(d: Device, target: bgpu_d3d12.ID3D12Resource, v: ViewDescriptor, depth_read_only: bool, stencil_read_only: bool) -> Handle needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
     let l = d.c.libraries
     let h = std.sync.Shared.with_mutex(d.dsvs, |mut p: CpuPool| -> Handle { p.take(l)? })
-    let raw = v.to_dsv(depth_read_only, stencil_read_only)
+    let raw = v.to_dsv(DsvReadOnly { depth: depth_read_only, stencil: stencil_read_only })
     d.c.raw.create_depth_stencil_view(target, bgpu_d3d12.At.d3d12_depth_stencil_view_desc(raw), h.raw())
     h
 }

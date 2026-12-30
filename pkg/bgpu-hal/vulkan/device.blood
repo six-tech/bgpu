@@ -136,7 +136,7 @@ fn Device.check_budget(d: Device, location: MemoryLocation, size: u64, type_bits
     fail bgpu_hal.DeviceError.OutOfMemory
 }
 
-fn Device.check_if_oom(d: Device) needs { bgpu_hal.Gpu, std.Log } fails { bgpu_hal.DeviceError } {
+fn Device.check_if_oom(d: Device) needs { bgpu_hal.Gpu } fails { bgpu_hal.DeviceError } {
     let .Some(threshold) = d.instance.memory_budget_thresholds.for_device_loss else { return }
     let .Some((memory, budget)) = d.memory_budget() else { return }
     for i in 0..memory.memory_heap_count.to_u64() {
@@ -198,7 +198,7 @@ fn Device.destroy_buffer(d: Device, buffer: bgpu_hal.Buffer) needs { bgpu_hal.Gp
     d.release_memory(buffer.memory)
 }
 
-fn Device.map_buffer(d: Device, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) -> bgpu_hal.BufferMapping needs { std.Log } fails { bgpu_hal.DeviceError } {
+fn Device.map_buffer(d: Device, buffer: bgpu_hal.Buffer, range: bgpu_hal.MemoryRange) -> bgpu_hal.BufferMapping needs { std.Log } {
     if buffer.memory == 0 || buffer.memory == BORROWED { usage_error("tried to map external buffer") }
     let a = d.allocation(buffer.memory)
     if a.mapped.is_null() { usage_error("tried to map a buffer that the CPU cannot reach") }

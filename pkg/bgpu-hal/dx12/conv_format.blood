@@ -140,11 +140,13 @@ fn map_texture_format_for_copy(f: bgpu_types.TextureFormat, aspect: u8) -> Optio
     .None
 }
 
+@derive(Copy) struct ResourceFormatOptions { has_view_formats: bool = false, can_cast: bool = false }
+
 /// The format to make a texture with. One that will be viewed as another has no type, unless the device can cast.
-fn map_texture_format_for_resource(f: bgpu_types.TextureFormat, usage: u32, has_view_formats: bool, can_cast: bool) -> bgpu_d3d12.DXGI_FORMAT {
-    if can_cast { return map_texture_format(f) }
+fn map_texture_format_for_resource(f: bgpu_types.TextureFormat, usage: u32, options: ResourceFormatOptions) -> bgpu_d3d12.DXGI_FORMAT {
+    if options.can_cast { return map_texture_format(f) }
     // Views of a format's sRGB twin are the only ones there can be.
-    if has_view_formats {
+    if options.has_view_formats {
         return match f {
             .Rgba8Unorm | .Rgba8UnormSrgb => bgpu_d3d12.DXGI_FORMAT_R8G8B8A8_TYPELESS,
             .Bgra8Unorm | .Bgra8UnormSrgb => bgpu_d3d12.DXGI_FORMAT_B8G8R8A8_TYPELESS,

@@ -1,7 +1,7 @@
 /// What describes an instance, its adapters and its surfaces.
 namespace bgpu_hal
 
-pub struct InstanceDescriptor {
+@derive(Copy) pub struct InstanceDescriptor {
     pub name: view str
     /// `InstanceFlags` bits.
     pub flags: u32

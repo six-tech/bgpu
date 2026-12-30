@@ -91,7 +91,9 @@ fn CommandEncoder.reset_all(mut e: CommandEncoder, command_buffers: [bgpu_hal.Co
     e.discarded.clear()
     e.framebuffers.for_each(|_k: FramebufferKey, f: bgpu_vk.Framebuffer| { e.c.raw.destroy_framebuffer(f) })
     e.framebuffers.clear()
-    let _ = try e.c.raw.reset_command_pool(e.pool, bgpu_vk.CommandPoolResetFlags {})
+    if e.c.raw.reset_command_pool_fp != 0 {
+        let _ = bgpu_vk.Vk.reset_command_pool(e.c.raw.reset_command_pool_fp, e.c.raw.handle, e.pool, bgpu_vk.CommandPoolResetFlags {})
+    }
 }
 
 fn CommandEncoder.transition_buffers(mut e: CommandEncoder, barriers: [bgpu_hal.BufferBarrier]) needs { bgpu_hal.Gpu } {

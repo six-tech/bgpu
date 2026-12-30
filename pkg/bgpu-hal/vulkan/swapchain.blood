@@ -165,12 +165,12 @@ fn SurfaceSync.destroy(s: SurfaceSync, c: Context) needs { bgpu_hal.Gpu } {
 /// Waits for the device, and destroys all but the swapchain itself.
 fn Swapchain.release_resources(mut s: Swapchain) needs { bgpu_hal.Gpu } {
     // There is no portable way to wait only until what was presented is shown.
-    let _ = try s.c.raw.device_wait_idle()
+    if s.c.raw.device_wait_idle_fp != 0 { let _ = bgpu_vk.Vk.device_wait_idle(s.c.raw.device_wait_idle_fp, s.c.raw.handle) }
     if s.fence is .Some(f) {
         // An acquire that took too long may still be about to signal it.
         if s.pending is .Some {
             let fences: [bgpu_vk.Fence; 1] = [f]
-            let _ = try s.c.raw.wait_for_fences(fences, 1, u64.MAX)
+            if s.c.raw.wait_for_fences_fp != 0 { let _ = bgpu_vk.Vk.wait_for_fences(s.c.raw.wait_for_fences_fp, s.c.raw.handle, 1, fences, 1, u64.MAX) }
         }
         s.c.raw.destroy_fence(f)
     }

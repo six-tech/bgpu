@@ -232,7 +232,7 @@ priv fn PosixSem.from_library(l: bgpu_gl.DynamicLibrary) -> PosixSem needs { bgp
 /// Resolves POSIX named semaphore entry points, retaining any fallback library handle `L`
 /// until the caller closes it after the last semaphore call. Closes `L` immediately if the
 /// fallback library does not provide all 6 symbols.
-priv fn resolve_posix_sem<L>(
+priv fn resolve_posix_sem<L: std.Storable>(
     default_sem: PosixSem,
     open_fallback: || -> Option<L> from { open_fallback },
     read_fallback: |L| -> PosixSem from { read_fallback },

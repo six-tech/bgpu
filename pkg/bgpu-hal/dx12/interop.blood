@@ -143,7 +143,7 @@ pub fn create_shared_texture(d: bgpu_hal.Device, desc: bgpu_hal.TextureDescripto
         height: desc.size.height,
         depth_or_array_size: desc.size.depth_or_array_layers.to_u16(),
         mip_levels: desc.mip_level_count.to_u16(),
-        format: map_texture_format_for_resource(desc.format, desc.usage, desc.view_formats.len() > 0, c.private_caps.casting_fully_typed_format_supported),
+        format: map_texture_format_for_resource(desc.format, desc.usage, ResourceFormatOptions { has_view_formats: desc.view_formats.len() > 0, can_cast: c.private_caps.casting_fully_typed_format_supported }),
         sample_desc: bgpu_d3d12.DXGI_SAMPLE_DESC { count: desc.sample_count },
         layout: bgpu_d3d12.D3D12_TEXTURE_LAYOUT_UNKNOWN,
         flags: shared_texture_resource_flags(desc.usage, options),
