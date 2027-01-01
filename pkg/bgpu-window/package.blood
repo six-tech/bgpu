@@ -13,6 +13,8 @@ Package {
             "DispatchMessageA", "LoadCursorA", "PostMessageA", "bgpu_window_*", "dlopen", "dlsym", "@indirect", "calloc", "realloc", "free", "memcpy", "strncpy", "mmap",
             "munmap", "close", "poll",
         ]
-        windows: Link { libs: ["user32"] }
+        links: [
+            Link { target: "windows", libs: ["user32"] }
+        ]
     }
 }
