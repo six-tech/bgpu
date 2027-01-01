@@ -45,11 +45,11 @@ fn Run.cache_of(r: Run, l: Line) -> Option<bgpu_core.PipelineCacheId> fails { Mi
     .Some(id)
 }
 
-fn Run.call_pipeline(mut r: Run, l: Line, body: str) -> Option<str> needs { bgpu_hal.Gpu, std.Log, std.Unsafe } {
+fn Run.call_pipeline(mut r: Run, l: Line, body: str) -> Option<str> needs { bgpu_hal.Gpu, std.Log } {
     try { r.try_pipeline(l, body)? } catch { e => missing(e.name) }
 }
 
-priv fn Run.try_pipeline(mut r: Run, l: Line, body: str) -> Option<str> needs { bgpu_hal.Gpu, std.Log, std.Unsafe } fails { Missing } {
+priv fn Run.try_pipeline(mut r: Run, l: Line, body: str) -> Option<str> needs { bgpu_hal.Gpu, std.Log } fails { Missing } {
     let name = l.word(0)
     let label = l.label()
     match l.op {
@@ -78,7 +78,7 @@ priv fn Run.try_pipeline(mut r: Run, l: Line, body: str) -> Option<str> needs { 
     .Some(DONE)
 }
 
-priv fn Run.make_cache(mut r: Run, l: Line) -> str needs { bgpu_hal.Gpu, std.Log, std.Unsafe } {
+priv fn Run.make_cache(mut r: Run, l: Line) -> str needs { bgpu_hal.Gpu, std.Log } {
     let label = l.label()
     let data: Vec<u8> = [number(n).to_u8() for n in l.list("data")]
     let desc = bgpu_core.PipelineCacheDescriptor { label, fallback: l.has("fallback") }
@@ -89,7 +89,7 @@ priv fn Run.make_cache(mut r: Run, l: Line) -> str needs { bgpu_hal.Gpu, std.Log
     "Some([${std.text.join([std.text.show(b) for b in out], ", ")}])"
 }
 
-priv fn Run.make_passthrough(mut r: Run, l: Line, body: str) -> str needs { bgpu_hal.Gpu, std.Log, std.Unsafe } {
+priv fn Run.make_passthrough(mut r: Run, l: Line, body: str) -> str needs { bgpu_hal.Gpu, std.Log } {
     let desc = bgpu_types.CreateShaderModuleDescriptorPassthrough { label: l.label() }
     for e in l.list("entries") { desc.entry_points.push(bgpu_types.PassthroughShaderEntryPoint { name: e.clone(), workgroup_size: (1, 1, 1) }) }
     if l.has("spirv") { desc.spirv = .Some([0x07230203]) }

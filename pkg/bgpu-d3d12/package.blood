@@ -6,9 +6,34 @@ Package {
     caps: []
     test_caps: [.Stdio]
     ffi: Ffi {
-        symbols: [
-            "@indirect", "bgpu_d3d12_at", "bgpu_d3d12_slot", "bgpu_d3d12_test_*", "memcpy", "memmove", "memset",
-            "LoadLibraryExW", "GetProcAddress", "FreeLibrary",
+        symbols: ["bgpu_d3d12_*"]
+        links: [
+            Link {
+                target: "windows"
+                c_sources: ["c/bgpu_d3d12_shim.c"]
+                c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-Wall", "-Wextra"]
+                libs: ["kernel32"]
+            }
+            Link {
+                target: "macos"
+                c_sources: ["c/bgpu_d3d12_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "ios"
+                c_sources: ["c/bgpu_d3d12_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "linux"
+                c_sources: ["c/bgpu_d3d12_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "android"
+                c_sources: ["c/bgpu_d3d12_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
         ]
     }
 }

@@ -40,41 +40,10 @@ fn debug_line(source: u32, kind: u32, id: u32, severity: u32, message: str) -> s
     "${severity_name(severity)} GLES: [${source_name(source)}/${type_name(kind)}] ID $id : $message\n"
 }
 
-/// OpenGL calls it, maybe from a thread of its own. What is less than a warning is not written, for that has a line for each buffer made.
-@c_fn("bgpu_hal_gl_debug_callback")
-pub fn debug_callback(source: u32, kind: u32, id: u32, severity: u32, length: i32, message: u64, _user_data: u64) {
-    if severity != bgpu_gl.DEBUG_SEVERITY_HIGH && severity != bgpu_gl.DEBUG_SEVERITY_MEDIUM { return }
-    provide { std.Unsafe } {
-        provide { bgpu_hal.Gpu } {
-            let p = bgpu_gl.CStrPtr { addr: message }
-            let text = p.to_str()
-            if length >= 0 && length.to_u64() < text.len() { text = text[0..length.to_u64()].clone() }
-            bgpu_vk.print_error(debug_line(source, kind, id, severity, text))
-        }
-    }
-}
-
 const EGL_DEBUG_MSG_CRITICAL_KHR: u32 = 0x33B9
 const EGL_DEBUG_MSG_ERROR_KHR: u32 = 0x33BA
 const EGL_DEBUG_MSG_WARN_KHR: u32 = 0x33BB
 const EGL_DEBUG_MSG_INFO_KHR: u32 = 0x33BC
-
-/// The same for EGL.
-@c_fn("bgpu_hal_egl_debug_callback")
-pub fn egl_debug_callback(error: u32, command: u64, kind: u32, _thread: u64, _object: u64, message: u64) {
-    let severity = match kind {
-        EGL_DEBUG_MSG_CRITICAL_KHR | EGL_DEBUG_MSG_ERROR_KHR => "ERROR",
-        EGL_DEBUG_MSG_WARN_KHR => "WARN",
-        _ => return,
-    }
-    provide { std.Unsafe } {
-        provide { bgpu_hal.Gpu } {
-            let from_ = bgpu_gl.CStrPtr { addr: command }.to_str()
-            let text = bgpu_gl.CStrPtr { addr: message }.to_str()
-            bgpu_vk.print_error("$severity EGL '$from_' code 0x${hex(error)}: $text\n")
-        }
-    }
-}
 
 fn hex(n: u32) -> str {
     let out = std.bytes.Bytes.new()

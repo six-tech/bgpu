@@ -15,15 +15,13 @@ priv const SHADER: str = "RWStructuredBuffer<uint> numbers : register(u0);\n[num
 @derive(Copy) priv struct Libraries { d3d12: bgpu_d3d12.D3d12Dll, dxgi: bgpu_d3d12.DxgiDll, compiler: bgpu_d3d12.D3dcompilerDll, kernel: bgpu_d3d12.Kernel32Dll }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { std.Unsafe } {
-        provide { bgpu_d3d12.Driver } {
-            try {
-                if run()? { 0u8 } else { 1u8 }
-            } catch {
-                bgpu_d3d12.LoadError { library } => failed("this machine has no $library"),
-                bgpu_d3d12.Error { result } => failed("Direct3D answered ${result.text()}"),
-                NoAdapter {} => failed("no adapter can run Direct3D 12"),
-            }
+    provide { bgpu_d3d12.Driver } {
+        try {
+            if run()? { 0u8 } else { 1u8 }
+        } catch {
+            bgpu_d3d12.LoadError { library } => failed("this machine has no $library"),
+            bgpu_d3d12.Error { result } => failed("Direct3D answered ${result.text()}"),
+            NoAdapter {} => failed("no adapter can run Direct3D 12"),
         }
     }
 }

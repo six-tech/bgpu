@@ -104,7 +104,7 @@ priv fn record_one(d: Device, mut p: Stock, mut seed: u64) needs { bgpu_hal.Gpu,
 
 /// The back end writes its calls down here, and stops if one names what is not there, or if something is left at the end.
 test "passes and bundles of whatever ids only give the back end what is there" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
         let uniform = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
         let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT, ty: uniform }
@@ -131,11 +131,11 @@ test "passes and bundles of whatever ids only give the back end what is there" {
         Device.close(move d)
         Instance.close(move i)
         assert drawn > 300 && errors > 300
-    } }
+    }
 }
 
 test "a bundle keeps what it names, and gives it up when it goes" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
         let uniform = bgpu_types.BindingType.Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None }
         let entry = bgpu_types.BindGroupLayoutEntry { binding: 0, visibility: bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT, ty: uniform }
@@ -173,5 +173,5 @@ test "a bundle keeps what it names, and gives it up when it goes" {
         Device.close(move d)
         Instance.close(move i)
         assert ran && errors == 0 && left == 0
-    } }
+    }
 }

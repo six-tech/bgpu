@@ -5,11 +5,35 @@ Package {
     caps: []
     test_caps: [.Stdio]
     ffi: Ffi {
-        symbols: [
-            "@indirect", "bgpu_vk_at", "bgpu_vk_test_*", "memcpy", "memmove", "memset", "calloc", "free",
-            "LoadLibraryExA", "GetProcAddress", "FreeLibrary",
-            "dlopen", "dlsym", "dlclose", "_write", "write",
-            "_wcreat", "_setmode", "_close", "creat", "close",
+        symbols: ["bgpu_vk_*"]
+        links: [
+            Link {
+                target: "macos"
+                c_sources: ["c/bgpu_vk_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "ios"
+                c_sources: ["c/bgpu_vk_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "linux"
+                c_sources: ["c/bgpu_vk_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+                libs: ["dl"]
+            }
+            Link {
+                target: "android"
+                c_sources: ["c/bgpu_vk_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "windows"
+                c_sources: ["c/bgpu_vk_shim.c"]
+                c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-Wall", "-Wextra"]
+                libs: ["kernel32"]
+            }
         ]
     }
 }

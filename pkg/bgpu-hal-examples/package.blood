@@ -19,6 +19,8 @@ Package {
             "PrintWindow", "GetDC", "ReleaseDC", "CreateCompatibleDC", "CreateCompatibleBitmap", "SelectObject", "DeleteObject", "DeleteDC", "GetDIBits",
             "dlopen", "close", "dlsym", "@indirect", "bgpu_hal_examples_*",
         ]
-        windows: Link { libs: ["user32", "gdi32"] }
+        links: [
+            Link { target: "windows", libs: ["user32", "gdi32"] }
+        ]
     }
 }

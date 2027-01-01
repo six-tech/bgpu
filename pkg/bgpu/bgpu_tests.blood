@@ -28,7 +28,7 @@ fn open_noop(features: bgpu_types.Features = bgpu_types.Features {}, limits: bgp
 }
 
 test "what is mapped can be written and read" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -41,11 +41,11 @@ test "what is mapped can be written and read" {
         assert (d.read_mapped(b, 8)?).len() == 8
         d.unmap(b)
         assert d.map_status(b) == .Unmapped
-    } }
+    }
 }
 
 test "scopes catch the errors of their kind, and the rest can be kept" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -60,11 +60,11 @@ test "scopes catch the errors of their kind, and the rest can be kept" {
         assert memory.pop(d) == .None
         assert (d.take_errors()).len() == 1
         assert (d.take_errors()).is_empty()
-    } }
+    }
 }
 
 test "a scope lets go of what it keeps" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -76,11 +76,11 @@ test "a scope lets go of what it keeps" {
         s.close(d)
         d.write_buffer(b, 0, [1, 2, 3, 4])
         assert (d.take_errors()).len() == 1
-    } }
+    }
 }
 
 test "the belt uses its memory again" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -104,11 +104,11 @@ test "the belt uses its memory again" {
         let (large, _) = belt.allocate(d, 128)
         assert large != first && large.size() == 128
         belt.finish(d)
-    } }
+    }
 }
 
 test "textures take the levels of each layer, or the layers of each level" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -118,11 +118,11 @@ test "textures take the levels of each layer, or the layers of each level" {
             let t = d.create_texture_with_data(bgpu_types.TextureDescriptor { size: .{ width: 4, height: 4, depth_or_array_layers: 2 }, mip_level_count: 3, format: .R8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING }, data, order)
             assert t.usage() == bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST
         }
-    } }
+    }
 }
 
 test "a texture is drawn on another" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -133,7 +133,7 @@ test "a texture is drawn on another" {
         blitter.copy_to(d, mut e, d.create_view(from_), d.create_view(to))
         assert d.submit([e.finish()]) is .Some
         blitter.drop(d)
-    } }
+    }
 }
 
 test "attributes follow each other" {
@@ -156,7 +156,7 @@ fn draw_three<E: RenderEncoder + ?Discard>(mut e: E, pipeline: RenderPipeline) {
 }
 
 test "the same code draws in a pass and in a bundle" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -172,11 +172,11 @@ test "the same code draws in a pass and in a bundle" {
         pass.execute_bundles([made])
         pass.end(mut e)
         assert d.submit([e.finish()]) is .Some
-    } }
+    }
 }
 
 test "a buffer is mapped when what was recorded is submitted" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -210,11 +210,11 @@ test "a buffer is mapped when what was recorded is submitted" {
         e2.map_buffer_on_submit(all[0], .Read)
         let _ = d.submit([e2.finish()])
         assert scope.pop(d) is .Some
-    } }
+    }
 }
 
 test "the belt gets its memory back on its own" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let d = Device.noop()?
         defer d.close()
         let belt = StagingBelt.new(64)
@@ -228,7 +228,7 @@ test "the belt gets its memory back on its own" {
         }
         assert belt.recalled.len() == 1 && belt.free.is_empty()
         d.write_buffer_with(to, 0, 8, |mut b: [u8]| { b[0] = 1 })
-    } }
+    }
 }
 
 test "pipeline_cache_key formats Vulkan and sanitized GL renderer names" {
@@ -243,7 +243,7 @@ test "pipeline_cache_key formats Vulkan and sanitized GL renderer names" {
 }
 
 test "Instance.try_backend initializes a single backend and surfaces exact errors" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         // Succeeds for Noop when enabled, exposing only Backends.NOOP in active_backends().
         let desc = bgpu_types.InstanceDescriptor {}
         desc.backend_options.noop.enable = true
@@ -276,5 +276,5 @@ test "Instance.try_backend initializes a single backend and surfaces exact error
             assert metal is .Err
             if metal is .Err(e) { assert e.kind == .Unavailable && !e.message.is_empty() }
         }
-    } }
+    }
 }

@@ -80,31 +80,30 @@ const MAX_DYNAMIC_BUFFERS: u64 = 12
 
 /// What the back end needs of the system besides Direct3D.
 pub shareable extern service System {
-    @c_symbol("bgpu_hal_dx12_exception") fn exception_handler() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<bgpu_d3d12.EXCEPTION_POINTERS>>) -> i32>
-    fn put_layout(to: bgpu_vk.Ptr, x: LayoutRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn get_layout(mut x: LayoutRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn put_pipeline(to: bgpu_vk.Ptr, x: PipelineRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn get_pipeline(mut x: PipelineRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn put_group(to: bgpu_vk.Ptr, x: GroupRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn get_group(mut x: GroupRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn put_view(to: bgpu_vk.Ptr, x: ViewRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn get_view(mut x: ViewRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn get_exception(mut x: bgpu_d3d12.EXCEPTION_RECORD, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    @indirect fn push_entry(fp: u64, head: bgpu_vk.Ptr, entry: bgpu_vk.Ptr) -> bgpu_vk.Ptr
-    @indirect fn flush_entries(fp: u64, head: bgpu_vk.Ptr) -> bgpu_vk.Ptr
+    fn exception_handler_ptr() -> u64 = "bgpu_hal_dx12_exception_ptr"
+    fn put_layout(to: bgpu_vk.Ptr, x: LayoutRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    fn get_layout(mut x: LayoutRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    fn put_pipeline(to: bgpu_vk.Ptr, x: PipelineRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    fn get_pipeline(mut x: PipelineRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    fn put_group(to: bgpu_vk.Ptr, x: GroupRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    fn get_group(mut x: GroupRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    fn put_view(to: bgpu_vk.Ptr, x: ViewRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    fn get_view(mut x: ViewRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    fn push_entry(fp: u64, head: bgpu_vk.Ptr, entry: bgpu_vk.Ptr) -> bgpu_vk.Ptr = "bgpu_hal_c_u64__u64_u64"
+    fn flush_entries(fp: u64, head: bgpu_vk.Ptr) -> bgpu_vk.Ptr = "bgpu_hal_c_u64__u64"
     // Functions of command lists, whose addresses are in `Calls`.
-    @indirect fn draw(fp: u64, list: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32)
-    @indirect fn draw_indexed(fp: u64, list: u64, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32)
-    @indirect fn dispatch(fp: u64, list: u64, x: u32, y: u32, z: u32)
-    @indirect fn set_address(fp: u64, list: u64, root: u32, address: u64)
-    @indirect fn set_constant(fp: u64, list: u64, root: u32, value: u32, offset: u32)
-    @indirect fn set_constants(fp: u64, list: u64, root: u32, count: u32, @ptr values: [u32], offset: u32)
-    @indirect fn set_vertex_buffers(fp: u64, list: u64, first: u32, count: u32, @ptr views: [bgpu_d3d12.D3D12_VERTEX_BUFFER_VIEW])
+    fn draw(fp: u64, list: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) = "bgpu_hal_c_v__u64_u32_u32_u32_u32"
+    fn draw_indexed(fp: u64, list: u64, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) = "bgpu_hal_c_v__u64_u32_u32_u32_i32_u32"
+    fn dispatch(fp: u64, list: u64, x: u32, y: u32, z: u32) = "bgpu_hal_c_v__u64_u32_u32_u32"
+    fn set_address(fp: u64, list: u64, root: u32, address: u64) = "bgpu_hal_c_v__u64_u32_u64"
+    fn set_constant(fp: u64, list: u64, root: u32, value: u32, offset: u32) = "bgpu_hal_c_v__u64_u32_u32_u32"
+    fn set_constants(fp: u64, list: u64, root: u32, count: u32, @ptr values: [u32], offset: u32) = "bgpu_hal_c_v__u64_u32_u32_p_u32"
+    fn set_vertex_buffers(fp: u64, list: u64, first: u32, count: u32, @ptr views: [bgpu_d3d12.D3D12_VERTEX_BUFFER_VIEW]) = "bgpu_hal_c_v__u64_u32_u32_p"
     // Functions of user32.dll that take a struct by the first of its fields, which the bindings have as just that field.
-    @indirect fn get_monitor_info(fp: u64, monitor: bgpu_d3d12.HMONITOR, mut info: bgpu_d3d12.MONITORINFOEXW) -> i32
-    @indirect fn get_source_name(fp: u64, mut packet: bgpu_d3d12.DISPLAYCONFIG_SOURCE_DEVICE_NAME) -> i32
-    @indirect fn get_white_level(fp: u64, mut packet: bgpu_d3d12.DISPLAYCONFIG_SDR_WHITE_LEVEL) -> i32
-    @indirect fn query_display_config(fp: u64, flags: bgpu_d3d12.QUERY_DISPLAY_CONFIG_FLAGS, mut path_count: u32, @ptr mut paths: [bgpu_d3d12.DISPLAYCONFIG_PATH_INFO], mut mode_count: u32, @ptr mut modes: [bgpu_d3d12.DISPLAYCONFIG_MODE_INFO], topology: bgpu_d3d12.Ptr) -> bgpu_d3d12.WIN32_ERROR
+    fn get_monitor_info(fp: u64, monitor: bgpu_d3d12.HMONITOR, mut info: bgpu_d3d12.MONITORINFOEXW) -> i32 = "bgpu_hal_c_i32__u64_p"
+    fn get_source_name(fp: u64, mut packet: bgpu_d3d12.DISPLAYCONFIG_SOURCE_DEVICE_NAME) -> i32 = "bgpu_hal_c_i32__p"
+    fn get_white_level(fp: u64, mut packet: bgpu_d3d12.DISPLAYCONFIG_SDR_WHITE_LEVEL) -> i32 = "bgpu_hal_c_i32__p"
+    fn query_display_config(fp: u64, flags: bgpu_d3d12.QUERY_DISPLAY_CONFIG_FLAGS, mut path_count: u32, @ptr mut paths: [bgpu_d3d12.DISPLAYCONFIG_PATH_INFO], mut mode_count: u32, @ptr mut modes: [bgpu_d3d12.DISPLAYCONFIG_MODE_INFO], topology: bgpu_d3d12.Ptr) -> bgpu_d3d12.WIN32_ERROR = "bgpu_hal_c_u32__u32_p_p_p_p_u64"
 }
 
 /// Room for a record, or a failure if C's heap has none.

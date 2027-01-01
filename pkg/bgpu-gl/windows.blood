@@ -51,29 +51,29 @@ pub const INFINITE: u32 = 0xFFFF_FFFF
 
 /// Each of them as a C call through `fp`.
 pub shareable extern service WindowsCalls {
-    @indirect fn get_module_handle(fp: u64, name: CStrPtr) -> HANDLE
-    @indirect fn get_last_error(fp: u64) -> u32
-    @indirect fn create_thread(fp: u64, attributes: Ptr, stack_size: u64, start: Pfn, parameter: Ptr, flags: u32, @ptr mut id: [u32]) -> HANDLE
-    @indirect fn create_event(fp: u64, attributes: Ptr, manual_reset: i32, initial_state: i32, name: CStrPtr) -> HANDLE
-    @indirect fn set_event(fp: u64, event: HANDLE) -> i32
-    @indirect fn wait_for_single_object(fp: u64, handle: HANDLE, milliseconds: u32) -> u32
-    @indirect fn close_handle(fp: u64, handle: HANDLE) -> i32
-    @indirect fn acquire_srw_lock_exclusive(fp: u64, lock: Ptr)
-    @indirect fn release_srw_lock_exclusive(fp: u64, lock: Ptr)
-    @indirect fn get_class_info_ex(fp: u64, instance: HANDLE, class: CStrPtr, mut info: WNDCLASSEXA) -> i32
-    @indirect fn register_class_ex(fp: u64, class: WNDCLASSEXA) -> u16
-    @indirect fn create_window_ex(fp: u64, ex_style: u32, class: CStrPtr, name: CStrPtr, style: u32, x: i32, y: i32, width: i32, height: i32, parent: HWND, menu: HANDLE, instance: HANDLE, parameter: Ptr) -> HWND
-    @indirect fn destroy_window(fp: u64, window: HWND) -> i32
-    @indirect fn post_message(fp: u64, window: HWND, message: u32, w: u64, l: i64) -> i32
-    @indirect fn get_message(fp: u64, mut message: MSG, window: HWND, first: u32, last: u32) -> i32
-    @indirect fn dispatch_message(fp: u64, message: MSG) -> i64
-    @indirect fn get_dc(fp: u64, window: HWND) -> HDC
-    @indirect fn release_dc(fp: u64, window: HWND, dc: HDC) -> i32
-    @indirect fn choose_pixel_format(fp: u64, dc: HDC, format: PIXELFORMATDESCRIPTOR) -> i32
-    @indirect fn describe_pixel_format(fp: u64, dc: HDC, index: i32, bytes: u32, mut format: PIXELFORMATDESCRIPTOR) -> i32
-    @indirect fn get_pixel_format(fp: u64, dc: HDC) -> i32
-    @indirect fn set_pixel_format(fp: u64, dc: HDC, index: i32, format: PIXELFORMATDESCRIPTOR) -> i32
-    @indirect fn swap_buffers(fp: u64, dc: HDC) -> i32
+    fn get_module_handle(fp: u64, name: CStrPtr) -> HANDLE = "bgpu_gl_c_u64__u64"
+    fn get_last_error(fp: u64) -> u32 = "bgpu_gl_c_u32"
+    fn create_thread(fp: u64, attributes: Ptr, stack_size: u64, start: Pfn, parameter: Ptr, flags: u32, @ptr mut id: [u32]) -> HANDLE = "bgpu_gl_c_u64__u64_u64_u64_u64_u32_p"
+    fn create_event(fp: u64, attributes: Ptr, manual_reset: i32, initial_state: i32, name: CStrPtr) -> HANDLE = "bgpu_gl_c_u64__u64_i32_i32_u64"
+    fn set_event(fp: u64, event: HANDLE) -> i32 = "bgpu_gl_c_i32__u64"
+    fn wait_for_single_object(fp: u64, handle: HANDLE, milliseconds: u32) -> u32 = "bgpu_gl_c_u32__u64_u32"
+    fn close_handle(fp: u64, handle: HANDLE) -> i32 = "bgpu_gl_c_i32__u64"
+    fn acquire_srw_lock_exclusive(fp: u64, lock: Ptr) = "bgpu_gl_c_v__u64"
+    fn release_srw_lock_exclusive(fp: u64, lock: Ptr) = "bgpu_gl_c_v__u64"
+    fn get_class_info_ex(fp: u64, instance: HANDLE, class: CStrPtr, mut info: WNDCLASSEXA) -> i32 = "bgpu_gl_c_i32__u64_u64_p"
+    fn register_class_ex(fp: u64, class: WNDCLASSEXA) -> u16 = "bgpu_gl_c_u16__p"
+    fn create_window_ex(fp: u64, ex_style: u32, class: CStrPtr, name: CStrPtr, style: u32, x: i32, y: i32, width: i32, height: i32, parent: HWND, menu: HANDLE, instance: HANDLE, parameter: Ptr) -> HWND = "bgpu_gl_c_u64__u32_u64_u64_u32_i32_i32_i32_i32_u64_u64_u64_u64"
+    fn destroy_window(fp: u64, window: HWND) -> i32 = "bgpu_gl_c_i32__u64"
+    fn post_message(fp: u64, window: HWND, message: u32, w: u64, l: i64) -> i32 = "bgpu_gl_c_i32__u64_u32_u64_i64"
+    fn get_message(fp: u64, mut message: MSG, window: HWND, first: u32, last: u32) -> i32 = "bgpu_gl_c_i32__p_u64_u32_u32"
+    fn dispatch_message(fp: u64, message: MSG) -> i64 = "bgpu_gl_c_i64__p"
+    fn get_dc(fp: u64, window: HWND) -> HDC = "bgpu_gl_c_u64__u64"
+    fn release_dc(fp: u64, window: HWND, dc: HDC) -> i32 = "bgpu_gl_c_i32__u64_u64"
+    fn choose_pixel_format(fp: u64, dc: HDC, format: PIXELFORMATDESCRIPTOR) -> i32 = "bgpu_gl_c_i32__u64_p"
+    fn describe_pixel_format(fp: u64, dc: HDC, index: i32, bytes: u32, mut format: PIXELFORMATDESCRIPTOR) -> i32 = "bgpu_gl_c_i32__u64_i32_u32_p"
+    fn get_pixel_format(fp: u64, dc: HDC) -> i32 = "bgpu_gl_c_i32__u64"
+    fn set_pixel_format(fp: u64, dc: HDC, index: i32, format: PIXELFORMATDESCRIPTOR) -> i32 = "bgpu_gl_c_i32__u64_i32_p"
+    fn swap_buffers(fp: u64, dc: HDC) -> i32 = "bgpu_gl_c_i32__u64"
 }
 
 /// Their addresses, and the libraries they come from.

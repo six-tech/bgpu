@@ -172,7 +172,7 @@ priv fn check_adapter(x: bgpu_hal.ExposedAdapter) -> bool needs { bgpu_hal.Gpu, 
 }
 
 test "every adapter records, and shares its objects with the program" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         // Every Windows has at least WARP.
         let is_windows = std.os.target() is std.os.Os.Windows
         let .Some(i) = test_instance() else { return assert !is_windows }
@@ -188,5 +188,5 @@ test "every adapter records, and shares its objects with the program" {
         for r in report_adapters(i) { if r.outcome is .Success { feature_level, .. } && feature_level.raw >= bgpu_d3d12.D3D_FEATURE_LEVEL_11_0.raw && r.desc.vendor_id != 0 { usable += 1 } }
         assert usable == adapters.len()
         bgpu_hal.Instance.close(move i)
-    } }
+    }
 }

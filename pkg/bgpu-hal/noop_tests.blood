@@ -12,15 +12,15 @@ priv fn noop_instance(options: bgpu_types.BackendOptions) -> Instance needs { Gp
 }
 
 test "the no-op back end must be asked for" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let options = noop_options(false)
         let why = try { let _ = noop_instance(options)?; "" } catch { InstanceError { message } => message }
         assert why == "noop backend disabled because NoopBackendOptions::enable is false"
-    } }
+    }
 }
 
 test "the options of the no-op back end decide what its adapter says" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let options = noop_options(true)
         options.noop.subgroup_min_size = .Some(8)
         options.noop.device_type = .Some(.VirtualGpu)
@@ -34,7 +34,7 @@ test "the options of the no-op back end decide what its adapter says" {
         assert adapters[0].features == bgpu_types.Features.all() && adapters[0].capabilities.limits.max_bind_groups == 3
         assert adapters[0].capabilities.cooperative_matrix_properties.len() == 13
         Instance.close(move instance)
-    } }
+    }
 }
 
 /// Copies through command buffers and answers the last eight bytes of the copy.
@@ -69,7 +69,7 @@ priv fn copy_and_clear(device: Device, queue: Queue) -> [u8; 8] needs { Gpu, std
 }
 
 test "copies and clears happen in memory when they are submitted" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let options = noop_options(true)
         let instance = noop_instance(options)?
         let adapters = instance.enumerate_adapters(.None)
@@ -81,11 +81,11 @@ test "copies and clears happen in memory when they are submitted" {
         Queue.close(move queue)
         Instance.close(move instance)
         assert bytes[0] == 9 && bytes[3] == 12 && bytes[4] == 0 && bytes[7] == 0
-    } }
+    }
 }
 
 test "a buffer too large for the machine is out of memory" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let options = noop_options(true)
         let instance = noop_instance(options)?
         let adapters = instance.enumerate_adapters(.None)
@@ -95,7 +95,7 @@ test "a buffer too large for the machine is out of memory" {
         Device.close(move device)
         Instance.close(move instance)
         assert why == .Some(DeviceError.OutOfMemory)
-    } }
+    }
 }
 
 test "aspects of formats" {
@@ -124,4 +124,31 @@ test "a slab gives freed places again" {
     assert a == 1 && b == 2 && s.len() == 2
     assert s.remove(a) == .Some("a") && s.remove(a) == .None && s.remove(0) == .None && s.remove(9) == .None
     assert s.insert("c") == 1 && s.insert("d") == 3 && s.len() == 3
+}
+
+test "C23 MappedMemory shim handles offset round-trips, empty slices, and null bases safely" {
+    provide { Gpu } {
+        // Null base is a safe no-op for both read and write.
+        let empty_map = BufferMapping.empty()
+        let probe: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD]
+        empty_map.write(0, probe)
+        empty_map.read(0, mut probe)
+        assert probe[0] == 0xAA && probe[3] == 0xDD
+
+        // Heap-backed C23 mapped buffer round-trip with non-zero offset and empty slice.
+        let raw = bgpu_vk.Ptr.alloc_zeroed(32)
+        assert !raw.is_null()
+        defer raw.free_heap()
+        let mapping = BufferMapping { ptr: raw, is_coherent: true }
+        let no_bytes: [u8; 0] = []
+        mapping.write(0, no_bytes)
+        mapping.write(8, [10u8, 20, 30, 40, 50, 60])
+        let out: [u8; 6] = [0; 6]
+        mapping.read(8, mut out)
+        assert out[0] == 10 && out[1] == 20 && out[5] == 60
+        let shifted = mapping.from_offset(10)
+        let sub: [u8; 2] = [0; 2]
+        shifted.read(0, mut sub)
+        assert sub[0] == 30 && sub[1] == 40
+    }
 }

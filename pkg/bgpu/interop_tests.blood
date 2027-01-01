@@ -4,7 +4,7 @@ namespace bgpu
 priv const COPY_BOTH: u64 = bgpu_types.BufferUsages.COPY_SRC | bgpu_types.BufferUsages.COPY_DST
 
 test "a buffer of the hal is a buffer like any other" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -21,11 +21,11 @@ test "a buffer of the hal is a buffer like any other" {
         assert d.submit([]) is .Some
         d.destroy(b)
         assert d.buffer_as_hal(b) is .None
-    } }
+    }
 }
 
 test "an encoder takes native commands" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -41,11 +41,11 @@ test "an encoder takes native commands" {
             d.with_hal(|mut x: bgpu_core.Locked| { x.gear[0].encoders[at].clear_buffer(raw, bgpu_hal.MemoryRange { start: 0, end: 16 }) })
             if is_kept { assert d.submit([e.finish()]) is .Some } else { e.discard() }
         }
-    } }
+    }
 }
 
 test "a device is made of one that the hal opened" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let desc = bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP }
         desc.backend_options.noop.enable = true
         let i = Instance.new(desc)
@@ -58,11 +58,11 @@ test "a device is made of one that the hal opened" {
         defer d.close()
         assert i.with_hal(|mut x: bgpu_core.InstanceState| -> bool { x.place_of(.Noop) is .Some && x.place_of(.Vulkan) is .None })
         assert d.submit([d.create_command_encoder().finish()]) is .Some
-    } }
+    }
 }
 
 test "the core's things and these are the same" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_noop()?
         defer i.close()
         defer d.close()
@@ -83,7 +83,7 @@ test "the core's things and these are the same" {
         let other = a.request_device()?
         defer other.close()
         assert other.submit([other.create_command_encoder().finish()]) is .Some
-    } }
+    }
 }
 
 test "formats of textures and of shaders go both ways" {

@@ -17,7 +17,7 @@
 namespace bgpu_metal
 
 /// All a program needs to call Metal. A root wires it with
-/// `provide { std.Unsafe } { provide { bgpu_metal.Driver } { .. } }`.
+/// `provide { bgpu_metal.Driver } { .. }`.
 pub bundle Driver = { Msg, Runtime }
 
 /// An address of anything (`void *`), or null.
@@ -26,19 +26,19 @@ pub bundle Driver = { Msg, Runtime }
 
 /// The runtime's functions, and the C library's.
 pub shareable extern service Runtime {
-    @target(os: "macos") priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
-    @target(os: "macos") priv fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
-    @indirect priv fn look_up(fp: u64, name: std.ffi.CStr) -> u64
-    @indirect priv fn call(fp: u64) -> u64
-    @indirect priv fn call_with(fp: u64, x: u64) -> u64
-    @indirect priv fn call_with_two(fp: u64, x: u64, y: u64) -> u64
-    @indirect priv fn drop_one(fp: u64, x: u64)
-    @indirect priv fn time_base(fp: u64, @ptr mut parts: [u32]) -> i32
-    @indirect priv fn make_data(fp: u64, @ptr bytes: [u8], n: u64, queue: u64, destructor: u64) -> u64
-    priv fn length_of(text: Ptr) -> u64 = "strlen"
-    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn get_u64(@ptr mut xs: [u64], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn put_u64(to: Ptr, @ptr xs: [u64], bytes: u64) -> Ptr = "memcpy"
+    priv fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "bgpu_metal_dlopen"
+    priv fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "bgpu_metal_dlsym"
+    priv fn look_up(fp: u64, name: std.ffi.CStr) -> u64 = "bgpu_metal_look_up"
+    priv fn call(fp: u64) -> u64 = "bgpu_metal_call"
+    priv fn call_with(fp: u64, x: u64) -> u64 = "bgpu_metal_call_with"
+    priv fn call_with_two(fp: u64, x: u64, y: u64) -> u64 = "bgpu_metal_call_with_two"
+    priv fn drop_one(fp: u64, x: u64) = "bgpu_metal_drop_one"
+    priv fn time_base(fp: u64, @ptr mut parts: [u32]) -> i32 = "bgpu_metal_time_base"
+    priv fn make_data(fp: u64, @ptr bytes: [u8], n: u64, queue: u64, destructor: u64) -> u64 = "bgpu_metal_make_data"
+    priv fn length_of(text: Ptr) -> u64 = "bgpu_metal_strlen"
+    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "bgpu_metal_copy_from_addr"
+    priv fn get_u64(@ptr mut xs: [u64], from_: Ptr, bytes: u64) -> Ptr = "bgpu_metal_copy_from_addr"
+    priv fn put_u64(to: Ptr, @ptr xs: [u64], bytes: u64) -> Ptr = "bgpu_metal_copy_to_addr"
 }
 
 /// Metal is not on this system: its framework, or a function of it, is not there.

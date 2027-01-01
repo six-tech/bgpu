@@ -35,7 +35,7 @@ pub fn double(numbers: [f32]) -> Vec<f32> needs { bgpu.Gpu, std.Log } fails { bg
 }
 ```
 
-The root of the program gives what it needs: `provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { double([1.0, 2.0])? } }`. For drawing, in a window or not, see `pkg/bgpu-examples`.
+The root of the program gives what it needs: `provide { bgpu.Gpu, std.Log.Null } { double([1.0, 2.0])? }`. For drawing, in a window or not, see `pkg/bgpu-examples`.
 
 ## What is not as in the Rust crate
 

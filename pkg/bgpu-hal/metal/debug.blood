@@ -7,7 +7,7 @@ namespace bgpu_hal.metal
 
 /// What Metal calls back.
 pub shareable extern service Callback {
-    @c_symbol("bgpu_hal_metal_log") priv fn log() -> std.ffi.CFn<fn(std.ffi.Ptr<u64>, u64, u64, i64, u64)>
+    priv fn log_ptr() -> u64 = "bgpu_hal_metal_log_ptr"
 }
 
 /// A block of Objective-C's that captures nothing it would have to count: where it is, that it is global, what it runs,
@@ -33,18 +33,8 @@ fn Context.create_log_state(c: Context) -> u64 needs { bgpu_hal.Gpu, std.Log } {
     if block.is_null() { return state.raw }
     let (send, utf8) = o.text_call()
     // The descriptor is the last two words: nothing, and the size of the block.
-    let words: [u64; 8] = [isa, BLOCK_IS_GLOBAL, Callback.log().raw(), block.addr + 48, send, utf8, 0, 48]
+    let words: [u64; 8] = [isa, BLOCK_IS_GLOBAL, Callback.log_ptr(), block.addr + 48, send, utf8, 0, 48]
     bgpu_metal.Ptr { addr: block.addr }.write_words(words)
     state.add_log_handler(o, bgpu_metal.Ptr { addr: block.addr })
     state.raw
-}
-
-@c_fn("bgpu_hal_metal_log")
-pub fn log_callback(block: std.ffi.Ptr<u64>, _subsystem: u64, _category: u64, _level: i64, message: u64) {
-    provide { std.Unsafe } {
-        provide { bgpu_metal.Driver, bgpu_vk.Library } {
-            let text = bgpu_metal.text_with(block.read_at(4), block.read_at(5), message)
-            bgpu_vk.print_error(std.bytes.of_str("[shader debugPrintf] $text\n"))
-        }
-    }
 }

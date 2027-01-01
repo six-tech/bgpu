@@ -55,25 +55,7 @@ pub fn ISwapChainPanelNative.set_swap_chain(self_: ISwapChainPanelNative, swap_c
 pub shareable extern service Table {
     /// The function at `index` of the object's table.
     fn slot(object: u64, index: u64) -> u64 = "bgpu_d3d12_slot"
-    @c_symbol("bgpu_d3d12_slot") priv fn slot_symbol() -> std.ffi.CFn<fn(u64, u64) -> u64>
-    @c_symbol("bgpu_d3d12_at") priv fn at_symbol() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>>>
 }
 
-/// What `Table.slot` calls: a C function so that reading an object's memory needs no more than calling one does.
-@c_fn("bgpu_d3d12_slot")
-pub fn slot_of(object: u64, index: u64) -> u64 {
-    provide { std.Unsafe } {
-        std.ffi.Ptr.from_raw<u64>(std.ffi.Ptr.from_raw<u64>(object).read()).read_at(index)
-    }
-}
-
-/// What the ops of `At` call.
-@c_fn("bgpu_d3d12_at")
-pub fn address_of(address: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> { address }
-
-/// Links the two functions above into the program, by taking their addresses. Loading any library calls it, so only a
-/// program that loads none needs to.
-pub fn link() needs { Table } {
-    let _ = Table.slot_symbol()
-    let _ = Table.at_symbol()
-}
+/// Retained for source compatibility; `bgpu_d3d12_slot` and `bgpu_d3d12_at` are now linked via C23 `c_sources`.
+pub fn link() {}

@@ -219,7 +219,7 @@ test "GlStateCache deduplicates every tracked GLES state category and invalidate
 }
 
 test "CommandEncoder skips identical set_bind_group calls and re-emits on dynamic offset, layout, or texture copy" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+    provide { bgpu_hal.Gpu } {
         let layout1 = keep_words(make_test_layout_words()) ?? 0
         defer free_words(layout1)
         let layout2 = keep_words(make_test_layout_words()) ?? 0
@@ -280,11 +280,11 @@ test "CommandEncoder skips identical set_bind_group calls and re-emits on dynami
         assert found(e, OP_BIND_TEXTURE).len() == texs_before + 1
 
         CommandEncoder.close(move e)
-    } }
+    }
 }
 
 test "consecutive UI passes and command buffers emit zero redundant GLES state calls (GLES 3.0 & 3.1 paths)" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+    provide { bgpu_hal.Gpu } {
         let pipe_raw = keep_words(make_test_pipeline_words(101, true, true, bgpu_gl.BACK, 3)) ?? 0
         defer free_words(pipe_raw)
         let layout_raw = keep_words(make_test_layout_words()) ?? 0
@@ -366,11 +366,11 @@ test "consecutive UI passes and command buffers emit zero redundant GLES state c
 
             CommandEncoder.close(move e)
         }
-    } }
+    }
 }
 
 test "GlStateCache disables only stale attributes on pipeline shrink, detaches only dropped FBO slots, and invalidates on copies/barriers" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+    provide { bgpu_hal.Gpu } {
         let pipe3_raw = keep_words(make_test_pipeline_words(101, true, true, bgpu_gl.BACK, 3)) ?? 0
         defer free_words(pipe3_raw)
         let pipe1_raw = keep_words(make_test_pipeline_words(102, false, false, 0, 1)) ?? 0
@@ -448,5 +448,5 @@ test "GlStateCache disables only stale attributes on pipeline shrink, detaches o
         assert w.cache.stats.buffer_range_calls == 2
 
         CommandEncoder.close(move e)
-    } }
+    }
 }

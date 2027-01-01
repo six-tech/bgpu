@@ -22,10 +22,10 @@ pub fn Device.create_shader_module(d: Device, desc: ShaderModuleDescriptor) -> S
 
 /// The same without some of the checks that keep a shader from reaching what is not its own, or from never ending. The shader
 /// has to do without them: if it does not, anything can happen.
-pub fn Device.create_shader_module_trusted(d: Device, desc: ShaderModuleDescriptor, checks: bgpu_types.ShaderRuntimeChecks) -> ShaderModule needs { Gpu, std.Unsafe } { d.shader_of(desc, checks) }
+pub fn Device.create_shader_module_trusted(d: Device, desc: ShaderModuleDescriptor, checks: bgpu_types.ShaderRuntimeChecks) -> ShaderModule needs { Gpu } { d.shader_of(desc, checks) }
 
 /// Takes a shader in a form that the driver wants, which nobody checks. Needs `Features.PASSTHROUGH_SHADERS`.
-pub fn Device.create_shader_module_passthrough(d: Device, desc: bgpu_types.CreateShaderModuleDescriptorPassthrough) -> ShaderModule needs { Gpu, std.Log, std.Unsafe } {
+pub fn Device.create_shader_module_passthrough(d: Device, desc: bgpu_types.CreateShaderModuleDescriptorPassthrough) -> ShaderModule needs { Gpu, std.Log } {
     let id = d.core.create_shader_module_passthrough(desc)
     d.check()
     ShaderModule { id }
@@ -203,7 +203,7 @@ pub struct PipelineCacheDescriptor {
 }
 
 /// Makes a cache of compiled pipelines. The driver believes `data`, so it must be what a cache gave.
-pub fn Device.create_pipeline_cache(d: Device, desc: PipelineCacheDescriptor) -> PipelineCache needs { Gpu, std.Log, std.Unsafe } {
+pub fn Device.create_pipeline_cache(d: Device, desc: PipelineCacheDescriptor) -> PipelineCache needs { Gpu, std.Log } {
     let id = d.core.create_pipeline_cache(bgpu_core.PipelineCacheDescriptor { label: desc.label, data: desc.data, fallback: desc.fallback })
     d.check()
     PipelineCache { id }

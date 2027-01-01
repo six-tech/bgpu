@@ -32,32 +32,3 @@ fn line_of(message: str) -> Option<str> {
     }
     .Some("")
 }
-
-/// Handles only the messages of the debug layer. Everything else goes on to the next handler.
-@c_fn("bgpu_hal_dx12_exception")
-pub fn exception_handler(info: Option<std.ffi.Ptr<bgpu_d3d12.EXCEPTION_POINTERS>>) -> i32 {
-    let .Some(at) = info else { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
-    provide { std.Unsafe } {
-        provide { bgpu_hal.Gpu } {
-            let r = bgpu_d3d12.EXCEPTION_RECORD {}
-            let _ = System.get_exception(mut r, bgpu_vk.Ptr { addr: at.read().exception_record.addr }, std.mem.size_of<bgpu_d3d12.EXCEPTION_RECORD>())
-            if r.number_parameters != 2 { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
-            let (length, text) = (r.exception_information[0], bgpu_d3d12.Ptr { addr: r.exception_information[1] })
-            let said = if r.exception_code == bgpu_d3d12.DBG_PRINTEXCEPTION_C {
-                let bytes = Vec.filled(length, 0u8)
-                text.download_u8(mut bytes)
-                std.text.from_utf8_lossy(bytes)
-            } else if r.exception_code == bgpu_d3d12.DBG_PRINTEXCEPTION_WIDE_C {
-                let units = Vec.filled(length, 0u16)
-                text.download_u16(mut units)
-                std.utf16.utf16_to_utf8_lossy(units)
-            } else {
-                return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH
-            }
-            let .Some(message) = message_of(said) else { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
-            let .Some(line) = line_of(message) else { return bgpu_d3d12.EXCEPTION_CONTINUE_SEARCH }
-            if line != "" { bgpu_vk.print_error(line) }
-        }
-    }
-    bgpu_d3d12.EXCEPTION_CONTINUE_EXECUTION
-}

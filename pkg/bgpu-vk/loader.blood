@@ -13,32 +13,26 @@ pub enum LoadError {
 
 /// The system's own loader of libraries.
 pub shareable extern service Library {
-    @target(os: "windows") priv fn load_library(@ptr name: [u8], file: u64, flags: u32) -> u64 = "LoadLibraryExA"
-    @target(os: "windows") priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "GetProcAddress"
-    @target(os: "windows") priv fn free_library(library: u64) -> i32 = "FreeLibrary"
-    @target(os: "linux", os: "macos") priv fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
-    @target(os: "linux", os: "macos") priv fn dlsym(library: u64, name: CStrPtr) -> u64 = "dlsym"
-    @target(os: "linux", os: "macos") priv fn dlclose(library: u64) -> i32 = "dlclose"
-    @target(os: "windows") priv fn write_crt(fd: i32, @ptr text: [u8], n: u32) -> i32 = "_write"
-    @target(os: "linux", os: "macos") priv fn write_posix(fd: i32, @ptr text: [u8], n: u64) -> i64 = "write"
-    @target(os: "windows") priv fn create_crt(@ptr path: [u16], mode: i32) -> i32 = "_wcreat"
-    @target(os: "windows") priv fn set_mode_crt(fd: i32, mode: i32) -> i32 = "_setmode"
-    @target(os: "windows") priv fn close_crt(fd: i32) -> i32 = "_close"
-    @target(os: "linux", os: "macos") priv fn create_posix(@ptr path: [u8], mode: u32) -> i32 = "creat"
-    @target(os: "linux", os: "macos") priv fn close_posix(fd: i32) -> i32 = "close"
-    @c_symbol("bgpu_vk_at") priv fn at_symbol() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>>>
+    priv fn load_library(@ptr name: [u8], file: u64, flags: u32) -> u64 = "bgpu_vk_load_library_a"
+    priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "bgpu_vk_get_proc_address"
+    priv fn free_library(library: u64) -> i32 = "bgpu_vk_free_library"
+    priv fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "bgpu_vk_dlopen"
+    priv fn dlsym(library: u64, name: CStrPtr) -> u64 = "bgpu_vk_dlsym"
+    priv fn dlclose(library: u64) -> i32 = "bgpu_vk_dlclose"
+    priv fn write_crt(fd: i32, @ptr text: [u8], n: u32) -> i32 = "bgpu_vk_write_crt"
+    priv fn write_posix(fd: i32, @ptr text: [u8], n: u64) -> i64 = "bgpu_vk_write_posix"
+    priv fn create_crt(@ptr path: [u16], mode: i32) -> i32 = "bgpu_vk_create_crt"
+    priv fn set_mode_crt(fd: i32, mode: i32) -> i32 = "bgpu_vk_set_mode_crt"
+    priv fn close_crt(fd: i32) -> i32 = "bgpu_vk_close_crt"
+    priv fn create_posix(@ptr path: [u8], mode: u32) -> i32 = "bgpu_vk_create_posix"
+    priv fn close_posix(fd: i32) -> i32 = "bgpu_vk_close_posix"
 }
 
-/// All a program needs to call Vulkan. A root wires it with `provide { std.Unsafe } { provide { bgpu_vk.Driver } { .. } }`.
+/// All a program needs to call Vulkan. A root wires it with `provide { bgpu_vk.Driver } { .. }`.
 pub bundle Driver = { Vk, At, Newer, Memory, Library }
 
-/// What the ops of `At` call.
-@c_fn("bgpu_vk_at")
-pub fn at(address: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> { address }
-
-/// Links `at` into the program, by taking its address. `Entry.load` calls it, so only a program that uses `At` and
-/// never loads Vulkan needs to.
-pub fn link_at() needs { Library } { let _ = Library.at_symbol() }
+/// Retained for source compatibility; `bgpu_vk_at` is now linked via C23 `c_sources`.
+pub fn link_at() {}
 
 /// `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: the program's folder and the system's, never the current one.
 priv const SEARCH_DEFAULT_DIRS: u32 = 0x1000

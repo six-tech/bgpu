@@ -104,43 +104,40 @@ fn ContextVersion.has(v: ContextVersion, es: (u32, u32), desktop: (u32, u32)) ->
 
 /// What the back end needs of the system besides OpenGL.
 pub shareable extern service System {
-    @c_symbol("bgpu_hal_gl_debug_callback")
-    fn debug() -> std.ffi.CFn<fn(u32, u32, u32, u32, i32, u64, u64)>
-    @c_symbol("bgpu_hal_egl_debug_callback")
-    fn egl_debug() -> std.ffi.CFn<fn(u32, u64, u32, u64, u64, u64)>
-    @c_symbol("bgpu_hal_wgl_thread")
-    fn window_thread() -> std.ffi.CFn<fn(u64) -> u32>
-    fn put_words(to: bgpu_vk.Ptr, @ptr xs: [u64], bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn get_words(@ptr mut xs: [u64], from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    fn get_word(mut x: u32, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    @target(os: "linux", os: "macos") fn mutex_init(mutex: bgpu_vk.Ptr, attributes: bgpu_vk.Ptr) -> i32 = "pthread_mutex_init"
-    @target(os: "linux", os: "macos") fn mutex_lock(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_lock"
-    @target(os: "linux", os: "macos") fn mutex_unlock(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_unlock"
-    @target(os: "linux", os: "macos") fn mutex_destroy(mutex: bgpu_vk.Ptr) -> i32 = "pthread_mutex_destroy"
-    @target(os: "linux") fn getpid() -> i32 = "getpid"
+    fn debug_ptr() -> u64 = "bgpu_hal_gl_debug_callback_ptr"
+    fn egl_debug_ptr() -> u64 = "bgpu_hal_egl_debug_callback_ptr"
+    fn window_thread_ptr() -> u64 = "bgpu_hal_wgl_thread_ptr"
+    fn put_words(to: bgpu_vk.Ptr, @ptr xs: [u64], bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    fn get_words(@ptr mut xs: [u64], from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    fn get_word(mut x: u32, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    fn mutex_init(mutex: bgpu_vk.Ptr, attributes: bgpu_vk.Ptr) -> i32 = "bgpu_hal_mutex_init"
+    fn mutex_lock(mutex: bgpu_vk.Ptr) -> i32 = "bgpu_hal_mutex_lock"
+    fn mutex_unlock(mutex: bgpu_vk.Ptr) -> i32 = "bgpu_hal_mutex_unlock"
+    fn mutex_destroy(mutex: bgpu_vk.Ptr) -> i32 = "bgpu_hal_mutex_destroy"
+    fn getpid() -> i32 = "bgpu_hal_getpid"
     // Resolved via `dlsym` at runtime because Android Bionic omits POSIX named semaphores.
-    @indirect fn sem_open(fp: u64, name: bgpu_gl.CStrPtr, flags: i32, mode: u32, value: u32) -> bgpu_vk.Ptr
-    @indirect fn sem_post(fp: u64, semaphore: bgpu_vk.Ptr) -> i32
-    @indirect fn sem_trywait(fp: u64, semaphore: bgpu_vk.Ptr) -> i32
-    @indirect fn sem_getvalue(fp: u64, semaphore: bgpu_vk.Ptr, @ptr mut value: [i32]) -> i32
-    @indirect fn sem_close(fp: u64, semaphore: bgpu_vk.Ptr) -> i32
-    @indirect fn sem_unlink(fp: u64, name: bgpu_gl.CStrPtr) -> i32
+    fn sem_open(fp: u64, name: bgpu_gl.CStrPtr, flags: i32, mode: u32, value: u32) -> bgpu_vk.Ptr = "bgpu_hal_c_u64__u64_i32_u32_u32"
+    fn sem_post(fp: u64, semaphore: bgpu_vk.Ptr) -> i32 = "bgpu_hal_c_i32__u64"
+    fn sem_trywait(fp: u64, semaphore: bgpu_vk.Ptr) -> i32 = "bgpu_hal_c_i32__u64"
+    fn sem_getvalue(fp: u64, semaphore: bgpu_vk.Ptr, @ptr mut value: [i32]) -> i32 = "bgpu_hal_c_i32__u64_p"
+    fn sem_close(fp: u64, semaphore: bgpu_vk.Ptr) -> i32 = "bgpu_hal_c_i32__u64"
+    fn sem_unlink(fp: u64, name: bgpu_gl.CStrPtr) -> i32 = "bgpu_hal_c_i32__u64"
     // Functions of OpenGL with a parameter as only this back end has it.
-    @indirect fn set_uniform(fp: u64, location: i32, count: i32, @ptr value: [u32])
-    @indirect fn query_to(fp: u64, query: u32, parameter: u32, to: bgpu_gl.Ptr)
+    fn set_uniform(fp: u64, location: i32, count: i32, @ptr value: [u32]) = "bgpu_hal_c_v__i32_i32_p"
+    fn query_to(fp: u64, query: u32, parameter: u32, to: bgpu_gl.Ptr) = "bgpu_hal_c_v__u32_u32_u64"
     // Functions of extensions of EGL, and of libwayland-egl, by address.
-    @indirect fn egl_debug_control(fp: u64, callback: bgpu_gl.Pfn, @ptr attributes: [u64]) -> i32
-    @indirect fn egl_get_platform_display_ext(fp: u64, platform: u32, native_display: bgpu_gl.Ptr, @ptr attrib_list: [i32]) -> bgpu_gl.EglDisplay
-    @indirect fn egl_swap_with_damage(fp: u64, display: bgpu_gl.EglDisplay, surface: bgpu_gl.EglSurface, @ptr rects: [i32], count: i32) -> u32
-    @indirect fn egl_create_image(fp: u64, display: bgpu_gl.EglDisplay, context: bgpu_gl.EglContext, target: u32, buffer: bgpu_gl.Ptr, @ptr attributes: [i32]) -> bgpu_gl.EglImage
-    @indirect fn egl_destroy_image(fp: u64, display: bgpu_gl.EglDisplay, image: bgpu_gl.EglImage) -> u32
-    @indirect fn egl_image_target_texture(fp: u64, target: u32, image: bgpu_gl.EglImage)
-    @indirect fn wl_window_create(fp: u64, surface: bgpu_gl.Ptr, width: i32, height: i32) -> bgpu_gl.Ptr
-    @indirect fn wl_window_resize(fp: u64, window: bgpu_gl.Ptr, width: i32, height: i32, dx: i32, dy: i32)
-    @indirect fn wl_window_destroy(fp: u64, window: bgpu_gl.Ptr)
-    @indirect fn objc_selector(fp: u64, name: bgpu_gl.CStrPtr) -> u64
-    @indirect fn objc_send(fp: u64, object: u64, selector: u64) -> u64
+    fn egl_debug_control(fp: u64, callback: bgpu_gl.Pfn, @ptr attributes: [u64]) -> i32 = "bgpu_hal_c_i32__u64_p"
+    fn egl_get_platform_display_ext(fp: u64, platform: u32, native_display: bgpu_gl.Ptr, @ptr attrib_list: [i32]) -> bgpu_gl.EglDisplay = "bgpu_hal_c_u64__u32_u64_p"
+    fn egl_swap_with_damage(fp: u64, display: bgpu_gl.EglDisplay, surface: bgpu_gl.EglSurface, @ptr rects: [i32], count: i32) -> u32 = "bgpu_hal_c_u32__u64_u64_p_i32"
+    fn egl_create_image(fp: u64, display: bgpu_gl.EglDisplay, context: bgpu_gl.EglContext, target: u32, buffer: bgpu_gl.Ptr, @ptr attributes: [i32]) -> bgpu_gl.EglImage = "bgpu_hal_c_u64__u64_u64_u32_u64_p"
+    fn egl_destroy_image(fp: u64, display: bgpu_gl.EglDisplay, image: bgpu_gl.EglImage) -> u32 = "bgpu_hal_c_u32__u64_u64"
+    fn egl_image_target_texture(fp: u64, target: u32, image: bgpu_gl.EglImage) = "bgpu_hal_c_v__u32_u64"
+    fn wl_window_create(fp: u64, surface: bgpu_gl.Ptr, width: i32, height: i32) -> bgpu_gl.Ptr = "bgpu_hal_c_u64__u64_i32_i32"
+    fn wl_window_resize(fp: u64, window: bgpu_gl.Ptr, width: i32, height: i32, dx: i32, dy: i32) = "bgpu_hal_c_v__u64_i32_i32_i32_i32"
+    fn wl_window_destroy(fp: u64, window: bgpu_gl.Ptr) = "bgpu_hal_c_v__u64"
+    fn objc_selector(fp: u64, name: bgpu_gl.CStrPtr) -> u64 = "bgpu_hal_c_u64__u64"
+    fn objc_send(fp: u64, object: u64, selector: u64) -> u64 = "bgpu_hal_c_u64__u64_u64"
     // RenderDoc's.
-    @indirect fn renderdoc_get_api(fp: u64, version: i32, mut api: bgpu_gl.Ptr) -> i32
-    @indirect fn renderdoc_capture(fp: u64, device: bgpu_gl.Ptr, window: bgpu_gl.Ptr) -> u32
+    fn renderdoc_get_api(fp: u64, version: i32, mut api: bgpu_gl.Ptr) -> i32 = "bgpu_hal_c_i32__i32_p"
+    fn renderdoc_capture(fp: u64, device: bgpu_gl.Ptr, window: bgpu_gl.Ptr) -> u32 = "bgpu_hal_c_u32__u64_u64"
 }

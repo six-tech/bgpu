@@ -7,16 +7,15 @@ namespace bgpu_d3d12
 
 /// The system's own loader of libraries.
 pub shareable extern service Library {
-    @target(os: "windows") priv fn load_library(name: WStrPtr, file: u64, flags: u32) -> u64 = "LoadLibraryExW"
-    @target(os: "windows") priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "GetProcAddress"
-    @target(os: "windows") priv fn free_library(library: u64) -> i32 = "FreeLibrary"
+    priv fn load_library(name: WStrPtr, file: u64, flags: u32) -> u64 = "bgpu_d3d12_load_library_w"
+    priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "bgpu_d3d12_get_proc_address"
+    priv fn free_library(library: u64) -> i32 = "bgpu_d3d12_free_library"
 }
 
 /// `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: the program's folder and the system's, never the current one.
 priv const SEARCH_DEFAULT_DIRS: u32 = 0x1000
 
-priv fn open(path: str) -> u64 needs { Library, Table, At } fails { LoadError } {
-    link()
+priv fn open(path: str) -> u64 needs { Library, At } fails { LoadError } {
     let library: u64 = 0
     if std.os.target() is std.os.Os.Windows {
         let name = WideStr.new(path)
@@ -28,7 +27,7 @@ priv fn open(path: str) -> u64 needs { Library, Table, At } fails { LoadError } 
 }
 
 /// Loads a Windows library from the default search directories (`LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`).
-pub fn open_library(path: str) -> u64 needs { Library, Table, At } fails { LoadError } { open(path)? }
+pub fn open_library(path: str) -> u64 needs { Library, At } fails { LoadError } { open(path)? }
 
 /// Unloads a library. Nothing that came from it may be used again.
 pub fn close_library(library: u64) needs { Library } {

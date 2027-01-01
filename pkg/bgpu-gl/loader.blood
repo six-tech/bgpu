@@ -4,22 +4,17 @@ namespace bgpu_gl
 
 /// The system's own loader of libraries.
 pub shareable extern service Library {
-    @target(os: "windows") priv fn load_library(@ptr name: [u8], file: u64, flags: u32) -> u64 = "LoadLibraryExA"
-    @target(os: "windows") priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "GetProcAddress"
-    @target(os: "windows") priv fn get_module_handle(name: CStrPtr) -> u64 = "GetModuleHandleA"
-    @target(os: "windows") priv fn free_library(library: u64) -> i32 = "FreeLibrary"
-    @target(os: "linux", os: "macos") priv fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
-    @target(os: "linux", os: "macos") priv fn dlsym(library: u64, name: CStrPtr) -> u64 = "dlsym"
-    @target(os: "linux", os: "macos") priv fn dlclose(library: u64) -> i32 = "dlclose"
-    @c_symbol("bgpu_gl_at") priv fn at_symbol() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>>>
+    priv fn load_library(@ptr name: [u8], file: u64, flags: u32) -> u64 = "bgpu_gl_load_library_a"
+    priv fn get_proc_address(library: u64, name: CStrPtr) -> u64 = "bgpu_gl_get_proc_address"
+    priv fn get_module_handle(name: CStrPtr) -> u64 = "bgpu_gl_get_module_handle_a"
+    priv fn free_library(library: u64) -> i32 = "bgpu_gl_free_library"
+    priv fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "bgpu_gl_dlopen"
+    priv fn dlsym(library: u64, name: CStrPtr) -> u64 = "bgpu_gl_dlsym"
+    priv fn dlclose(library: u64) -> i32 = "bgpu_gl_dlclose"
 }
 
-/// All a program needs to call OpenGL. A root wires it with `provide { std.Unsafe } { provide { bgpu_gl.Driver } { .. } }`.
+/// All a program needs to call OpenGL. A root wires it with `provide { bgpu_gl.Driver } { .. }`.
 pub bundle Driver = { GlCalls, EglCalls, WglCalls, WindowsCalls, At, Memory, Library }
-
-/// What the ops of `At` call.
-@c_fn("bgpu_gl_at")
-pub fn at(address: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> { address }
 
 /// `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: the program's folder and the system's, never the current one.
 priv const SEARCH_DEFAULT_DIRS: u32 = 0x1000
@@ -33,8 +28,6 @@ priv const RTLD_NODELETE: i32 = 0x1000
 
 /// `.None` if there is none of this name.
 pub fn DynamicLibrary.open(name: str) -> Option<DynamicLibrary> needs { Library } {
-    // Links `at` into the program, by taking its address.
-    let _ = Library.at_symbol()
     let path = zero_ended(name)
     let handle: u64 = 0
     if std.os.target() is std.os.Os.Windows {

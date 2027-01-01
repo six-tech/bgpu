@@ -64,7 +64,7 @@ priv fn rays(d: Device, module: ShaderModuleId, label: str) -> RayTracingPipelin
     d.create_ray_tracing_pipeline(RayTracingPipelineDescriptor { label, ray_generation: stage, miss: stage, intersections: [.Triangle { closest_hit: stage, any_hit: .None }], max_recursion_depth: 1 })
 }
 
-priv fn open_for_rays() -> (Instance, Device) needs { bgpu_hal.Gpu, std.Log, std.Unsafe } fails { RequestDeviceError } {
+priv fn open_for_rays() -> (Instance, Device) needs { bgpu_hal.Gpu, std.Log } fails { RequestDeviceError } {
     open_noop(bgpu_types.DeviceDescriptor {
         required_features: bgpu_types.Features.EXPERIMENTAL_RAY_TRACING_PIPELINES.union(bgpu_types.Features.PIPELINE_CACHE),
         required_limits: bgpu_types.Limits.defaults().using_minimum_supported_acceleration_structure_values().using_minimum_supported_ray_tracing_pipeline_values(),
@@ -127,7 +127,7 @@ priv fn beside(d: Device, gate: std.sync.Shared<bgpu_hal.noop.Gate>, p: Parts, m
     out
 }
 
-priv fn run_beside(kind: u64, has_layout: bool, destroys: bool) -> (Meanwhile, Meanwhile, [u64; 3]) needs { bgpu_hal.Gpu, std.Log, std.Unsafe, std.tasks.Tasks } fails { RequestDeviceError } {
+priv fn run_beside(kind: u64, has_layout: bool, destroys: bool) -> (Meanwhile, Meanwhile, [u64; 3]) needs { bgpu_hal.Gpu, std.Log, std.tasks.Tasks } fails { RequestDeviceError } {
     let (i, d) = open_for_rays()?
     let p = parts(d, has_layout, d.create_pipeline_cache(PipelineCacheDescriptor { label: "" }))
     let module = module_of(d, RAY_STAGES)
@@ -151,7 +151,7 @@ priv fn run_beside(kind: u64, has_layout: bool, destroys: bool) -> (Meanwhile, M
 }
 
 test "a device can be used while another thread is in the hal's making of a pipeline" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+    provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
         for kind in 0..3 {
             for has_layout in [true, false] {
                 let (maker, other, after) = run_beside(kind, has_layout, false)?
@@ -161,18 +161,18 @@ test "a device can be used while another thread is in the hal's making of a pipe
                 assert after == [0, 0, 0]
             }
         }
-    } }
+    }
 }
 
 test "a pipeline that is in the hal when the device is destroyed is made" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+    provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
         for kind in 0..2 {
             for has_layout in [true, false] {
                 let (maker, _, after) = run_beside(kind, has_layout, true)?
                 assert maker.found && maker.errors == 0 && after == [0, 0, 0]
             }
         }
-    } }
+    }
 }
 
 /// Threads that make a pipeline, and one more that waits until all of them are in the hal.
@@ -187,7 +187,7 @@ priv fn at_once(d: Device, gate: std.sync.Shared<bgpu_hal.noop.Gate>, p: Parts, 
 }
 
 test "several threads are in the hal's making of pipelines at once" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+    provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
         let (i, d) = open_for_rays()?
         let p = parts(d, true, d.create_pipeline_cache(PipelineCacheDescriptor { label: "" }))
         let gate = std.sync.Shared.with_mutex(d.link.locked, |mut l: Locked| -> std.sync.Shared<bgpu_hal.noop.Gate> { bgpu_hal.noop.gate(l.gear[0].hal) })
@@ -201,7 +201,7 @@ test "several threads are in the hal's making of pipelines at once" {
         Device.close(move d)
         Instance.close(move i)
         assert met == [0, 0, 0, 3] && errors == 0
-    } }
+    }
 }
 
 /// The label of what an id leads to, and whether it is valid.
@@ -246,7 +246,7 @@ priv fn churn(move d: Device, shared: Parts, thread: u64, destroys: bool, others
     wrong
 }
 
-priv fn run_churn(destroys: bool) -> Vec<str> needs { bgpu_hal.Gpu, std.Log, std.Unsafe, std.tasks.Tasks } fails { RequestDeviceError } {
+priv fn run_churn(destroys: bool) -> Vec<str> needs { bgpu_hal.Gpu, std.Log, std.tasks.Tasks } fails { RequestDeviceError } {
     let (i, d) = open_for_rays()?
     let shared = parts(d, true, d.create_pipeline_cache(PipelineCacheDescriptor { label: "" }))
     // Each thread gets a handle of its own, and whichever is the last to close it ends the device.
@@ -266,15 +266,15 @@ priv fn run_churn(destroys: bool) -> Vec<str> needs { bgpu_hal.Gpu, std.Log, std
 }
 
 test "threads that make pipelines keep out of each other's way" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+    provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
         let none: Vec<str> = []
         assert run_churn(false)? == none
-    } }
+    }
 }
 
 test "a device may be destroyed while threads make pipelines" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
+    provide { bgpu_hal.Gpu, std.Log.Null, std.tasks.PoolTasks } {
         let none: Vec<str> = []
         for _ in 0..4 { assert run_churn(true)? == none }
-    } }
+    }
 }
