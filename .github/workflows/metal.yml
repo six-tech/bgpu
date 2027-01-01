@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BLOOD_VERSION: 0.0.28
-  BLOOD_SHA256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+  BLOOD_VERSION: 0.0.29
+  BLOOD_SHA256: f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86
   WGPU_REV: 33b2d00cee3e58fe2b210d24bb84b57aae3c8036
 
 jobs:
