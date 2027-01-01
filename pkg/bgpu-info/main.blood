@@ -14,7 +14,7 @@ priv struct Args {
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let a = try { cli.try_parse_env_as<Args>("", "")? } catch { u => return cli.report(move u) }
     let r = try {
-        if a.input is .Some(path) { report_in(path)? } else { provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { Report.from_this_machine() } } }
+        if a.input is .Some(path) { report_in(path)? } else { provide { bgpu.Gpu, std.Log.Null } { Report.from_this_machine() } }
     } catch { Failure { why } => return failed(why) }
     let text = if a.json { r.to_json() } else { human(r, if a.verbose > 1 { .All } else if a.verbose == 1 { .Limits } else if a.quiet { .Names } else { .Info }) }
     let path = a.output ?? "-"

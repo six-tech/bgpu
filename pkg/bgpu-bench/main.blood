@@ -6,7 +6,7 @@ priv const ROUNDS: u32 = 15
 priv const COUNT: u64 = 100_000
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+    provide { bgpu.Gpu, std.Log.Null } {
         try {
             run()?
             0
@@ -14,7 +14,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             std.sys.Stdio.eprintln(message)
             1
         } }
-    } }
+    }
 }
 
 priv fn run() needs { bgpu.Gpu, std.Log, std.sys.Stdio } fails { bgpu.Error } {

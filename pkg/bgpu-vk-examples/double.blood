@@ -16,17 +16,15 @@ priv const VALIDATION: str = "VK_LAYER_KHRONOS_validation"
 @derive(Copy) priv struct Adapter { device: bgpu_vk.PhysicalDevice, family: u32, api_version: u32 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { std.Unsafe } {
-        provide { bgpu_vk.Driver } {
-            try {
-                if run()? { 0u8 } else { 1u8 }
-            } catch {
-                bgpu_vk.LoadError.MissingLibrary => failed("this machine has no Vulkan library"),
-                bgpu_vk.LoadError.MissingFunction { name } => failed("Vulkan has no $name here"),
-                bgpu_vk.Error { result } => failed("Vulkan answered ${result.name()} (${result.raw})"),
-                Unsuitable { what: Missing.Adapter } => failed("no adapter has a compute queue"),
-                Unsuitable { what: Missing.MemoryType } => failed("no memory the CPU can write"),
-            }
+    provide { bgpu_vk.Driver } {
+        try {
+            if run()? { 0u8 } else { 1u8 }
+        } catch {
+            bgpu_vk.LoadError.MissingLibrary => failed("this machine has no Vulkan library"),
+            bgpu_vk.LoadError.MissingFunction { name } => failed("Vulkan has no $name here"),
+            bgpu_vk.Error { result } => failed("Vulkan answered ${result.name()} (${result.raw})"),
+            Unsuitable { what: Missing.Adapter } => failed("no adapter has a compute queue"),
+            Unsuitable { what: Missing.MemoryType } => failed("no memory the CPU can write"),
         }
     }
 }
