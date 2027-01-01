@@ -499,7 +499,7 @@ test "live headless EGL/GLES smoke: StreamRing Tier A/B, adopt_hal_buffer, and f
         assert !(std.os.target() is std.os.Os.Linux)
         return
     }
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, QuietLog, std.sys.SystemEnv } {
+    provide { bgpu_hal.Gpu, QuietLog, std.sys.SystemEnv } {
         let require_live = std.sys.Env.var("BGPU_REQUIRE_LIVE_GLES") == .Some("1")
         // Retain `bgpu_vk_at` for `bgpu_hal` backend dispatch tables when running GLES-only tests.
         bgpu_vk.link_at()
@@ -587,5 +587,5 @@ test "live headless EGL/GLES smoke: StreamRing Tier A/B, adopt_hal_buffer, and f
 
         // Verify all buffer counts are balanced back to 0.
         assert dev.gles[0].count_memory().buffers == 0
-    } }
+    }
 }

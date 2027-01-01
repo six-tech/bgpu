@@ -120,37 +120,37 @@ pub const WGL_FRAMEBUFFER_SRGB_CAPABLE_EXT: u32 = 0x20A9
 
 /// Every function of WGL as a C call through `fp`.
 pub shareable extern service WglCalls {
-    @indirect fn copy_context(fp: u64, hglrc_src: HGLRC, hglrc_dst: HGLRC, mask: u32) -> i32
-    @indirect fn create_context(fp: u64, h_dc: HDC) -> HGLRC
-    @indirect fn create_layer_context(fp: u64, h_dc: HDC, level: i32) -> HGLRC
-    @indirect fn delete_context(fp: u64, old_context: HGLRC) -> i32
-    @indirect fn describe_layer_plane(fp: u64, h_dc: HDC, pixel_format: i32, layer_plane: i32, n_bytes: u32, plpd: Ptr) -> i32
-    @indirect fn get_current_context(fp: u64) -> HGLRC
-    @indirect fn get_current_dc(fp: u64) -> HDC
-    @indirect fn get_layer_palette_entries(fp: u64, hdc: HDC, i_layer_plane: i32, i_start: i32, c_entries: i32, @ptr pcr: [u32]) -> i32
-    @indirect fn get_proc_address(fp: u64, lpsz_proc: CStrPtr) -> Pfn
-    @indirect fn make_current(fp: u64, h_dc: HDC, new_context: HGLRC) -> i32
-    @indirect fn realize_layer_palette(fp: u64, hdc: HDC, i_layer_plane: i32, b_realize: i32) -> i32
-    @indirect fn set_layer_palette_entries(fp: u64, hdc: HDC, i_layer_plane: i32, i_start: i32, c_entries: i32, @ptr pcr: [u32]) -> i32
-    @indirect fn share_lists(fp: u64, hrc_srv_share: HGLRC, hrc_srv_source: HGLRC) -> i32
-    @indirect fn swap_layer_buffers(fp: u64, hdc: HDC, fu_flags: u32) -> i32
-    @indirect fn use_font_bitmaps_a(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32) -> i32
-    @indirect fn use_font_bitmaps_w(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32) -> i32
-    @indirect fn use_font_outlines_a(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32, deviation: f32, extrusion: f32, format: i32, lpgmf: Ptr) -> i32
-    @indirect fn use_font_outlines_w(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32, deviation: f32, extrusion: f32, format: i32, lpgmf: Ptr) -> i32
-    @indirect fn create_context_attribs_arb(fp: u64, h_dc: HDC, h_share_context: HGLRC, @ptr attrib_list: [i32]) -> HGLRC
-    @indirect fn get_extensions_string_arb(fp: u64, hdc: HDC) -> CStrPtr
-    @indirect fn create_pbuffer_arb(fp: u64, h_dc: HDC, i_pixel_format: i32, i_width: i32, i_height: i32, @ptr pi_attrib_list: [i32]) -> HPBUFFERARB
-    @indirect fn get_pbuffer_dcarb(fp: u64, h_pbuffer: HPBUFFERARB) -> HDC
-    @indirect fn release_pbuffer_dcarb(fp: u64, h_pbuffer: HPBUFFERARB, h_dc: HDC) -> i32
-    @indirect fn destroy_pbuffer_arb(fp: u64, h_pbuffer: HPBUFFERARB) -> i32
-    @indirect fn query_pbuffer_arb(fp: u64, h_pbuffer: HPBUFFERARB, i_attribute: i32, @ptr mut pi_value: [i32]) -> i32
-    @indirect fn get_pixel_format_attribiv_arb(fp: u64, hdc: HDC, i_pixel_format: i32, i_layer_plane: i32, n_attributes: u32, @ptr pi_attributes: [i32], @ptr mut pi_values: [i32]) -> i32
-    @indirect fn get_pixel_format_attribfv_arb(fp: u64, hdc: HDC, i_pixel_format: i32, i_layer_plane: i32, n_attributes: u32, @ptr pi_attributes: [i32], @ptr mut pf_values: [f32]) -> i32
-    @indirect fn choose_pixel_format_arb(fp: u64, hdc: HDC, @ptr pi_attrib_i_list: [i32], @ptr pf_attrib_f_list: [f32], n_max_formats: u32, @ptr mut pi_formats: [i32], @ptr mut n_num_formats: [u32]) -> i32
-    @indirect fn get_extensions_string_ext(fp: u64) -> CStrPtr
-    @indirect fn swap_interval_ext(fp: u64, interval: i32) -> i32
-    @indirect fn get_swap_interval_ext(fp: u64) -> i32
+    fn copy_context(fp: u64, hglrc_src: HGLRC, hglrc_dst: HGLRC, mask: u32) -> i32 = "bgpu_gl_c_i32__u64_u64_u32"
+    fn create_context(fp: u64, h_dc: HDC) -> HGLRC = "bgpu_gl_c_u64__u64"
+    fn create_layer_context(fp: u64, h_dc: HDC, level: i32) -> HGLRC = "bgpu_gl_c_u64__u64_i32"
+    fn delete_context(fp: u64, old_context: HGLRC) -> i32 = "bgpu_gl_c_i32__u64"
+    fn describe_layer_plane(fp: u64, h_dc: HDC, pixel_format: i32, layer_plane: i32, n_bytes: u32, plpd: Ptr) -> i32 = "bgpu_gl_c_i32__u64_i32_i32_u32_u64"
+    fn get_current_context(fp: u64) -> HGLRC = "bgpu_gl_c_u64"
+    fn get_current_dc(fp: u64) -> HDC = "bgpu_gl_c_u64"
+    fn get_layer_palette_entries(fp: u64, hdc: HDC, i_layer_plane: i32, i_start: i32, c_entries: i32, @ptr pcr: [u32]) -> i32 = "bgpu_gl_c_i32__u64_i32_i32_i32_p"
+    fn get_proc_address(fp: u64, lpsz_proc: CStrPtr) -> Pfn = "bgpu_gl_c_u64__u64"
+    fn make_current(fp: u64, h_dc: HDC, new_context: HGLRC) -> i32 = "bgpu_gl_c_i32__u64_u64"
+    fn realize_layer_palette(fp: u64, hdc: HDC, i_layer_plane: i32, b_realize: i32) -> i32 = "bgpu_gl_c_i32__u64_i32_i32"
+    fn set_layer_palette_entries(fp: u64, hdc: HDC, i_layer_plane: i32, i_start: i32, c_entries: i32, @ptr pcr: [u32]) -> i32 = "bgpu_gl_c_i32__u64_i32_i32_i32_p"
+    fn share_lists(fp: u64, hrc_srv_share: HGLRC, hrc_srv_source: HGLRC) -> i32 = "bgpu_gl_c_i32__u64_u64"
+    fn swap_layer_buffers(fp: u64, hdc: HDC, fu_flags: u32) -> i32 = "bgpu_gl_c_i32__u64_u32"
+    fn use_font_bitmaps_a(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32) -> i32 = "bgpu_gl_c_i32__u64_u32_u32_u32"
+    fn use_font_bitmaps_w(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32) -> i32 = "bgpu_gl_c_i32__u64_u32_u32_u32"
+    fn use_font_outlines_a(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32, deviation: f32, extrusion: f32, format: i32, lpgmf: Ptr) -> i32 = "bgpu_gl_c_i32__u64_u32_u32_u32_f32_f32_i32_u64"
+    fn use_font_outlines_w(fp: u64, h_dc: HDC, first: u32, count: u32, list_base: u32, deviation: f32, extrusion: f32, format: i32, lpgmf: Ptr) -> i32 = "bgpu_gl_c_i32__u64_u32_u32_u32_f32_f32_i32_u64"
+    fn create_context_attribs_arb(fp: u64, h_dc: HDC, h_share_context: HGLRC, @ptr attrib_list: [i32]) -> HGLRC = "bgpu_gl_c_u64__u64_u64_p"
+    fn get_extensions_string_arb(fp: u64, hdc: HDC) -> CStrPtr = "bgpu_gl_c_u64__u64"
+    fn create_pbuffer_arb(fp: u64, h_dc: HDC, i_pixel_format: i32, i_width: i32, i_height: i32, @ptr pi_attrib_list: [i32]) -> HPBUFFERARB = "bgpu_gl_c_u64__u64_i32_i32_i32_p"
+    fn get_pbuffer_dcarb(fp: u64, h_pbuffer: HPBUFFERARB) -> HDC = "bgpu_gl_c_u64__u64"
+    fn release_pbuffer_dcarb(fp: u64, h_pbuffer: HPBUFFERARB, h_dc: HDC) -> i32 = "bgpu_gl_c_i32__u64_u64"
+    fn destroy_pbuffer_arb(fp: u64, h_pbuffer: HPBUFFERARB) -> i32 = "bgpu_gl_c_i32__u64"
+    fn query_pbuffer_arb(fp: u64, h_pbuffer: HPBUFFERARB, i_attribute: i32, @ptr mut pi_value: [i32]) -> i32 = "bgpu_gl_c_i32__u64_i32_p"
+    fn get_pixel_format_attribiv_arb(fp: u64, hdc: HDC, i_pixel_format: i32, i_layer_plane: i32, n_attributes: u32, @ptr pi_attributes: [i32], @ptr mut pi_values: [i32]) -> i32 = "bgpu_gl_c_i32__u64_i32_i32_u32_p_p"
+    fn get_pixel_format_attribfv_arb(fp: u64, hdc: HDC, i_pixel_format: i32, i_layer_plane: i32, n_attributes: u32, @ptr pi_attributes: [i32], @ptr mut pf_values: [f32]) -> i32 = "bgpu_gl_c_i32__u64_i32_i32_u32_p_p"
+    fn choose_pixel_format_arb(fp: u64, hdc: HDC, @ptr pi_attrib_i_list: [i32], @ptr pf_attrib_f_list: [f32], n_max_formats: u32, @ptr mut pi_formats: [i32], @ptr mut n_num_formats: [u32]) -> i32 = "bgpu_gl_c_i32__u64_p_p_u32_p_p"
+    fn get_extensions_string_ext(fp: u64) -> CStrPtr = "bgpu_gl_c_u64"
+    fn swap_interval_ext(fp: u64, interval: i32) -> i32 = "bgpu_gl_c_i32__i32"
+    fn get_swap_interval_ext(fp: u64) -> i32 = "bgpu_gl_c_i32"
 }
 
 /// The functions of WGL that opengl32.dll exports.

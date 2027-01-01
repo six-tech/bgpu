@@ -129,7 +129,7 @@ priv fn draw_with(mut e: CommandEncoder, pipeline: u64) needs { bgpu_hal.Gpu } {
 }
 
 test "a first instance moves the buffers of instances where draws take none" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+    provide { bgpu_hal.Gpu } {
         let pipeline = keep_words(pipeline_words(1)) ?? 0
         defer free_words(pipeline)
         let e = encoder(PrivateCapabilities.VERTEX_BUFFER_LAYOUT)
@@ -150,11 +150,11 @@ test "a first instance moves the buffers of instances where draws take none" {
         draw_with(mut new, pipeline)
         assert found(new, OP_SET_VERTEX_BUFFER).len() == 2
         CommandEncoder.close(move new)
-    } }
+    }
 }
 
 test "immediates outlive a pipeline, and only those that change are set again" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+    provide { bgpu_hal.Gpu } {
         let first = keep_words(pipeline_words(1)) ?? 0
         defer free_words(first)
         let second = keep_words(pipeline_words(2)) ?? 0
@@ -172,11 +172,11 @@ test "immediates outlive a pipeline, and only those that change are set again" {
         e.set_render_pipeline(bgpu_hal.RenderPipeline { raw: second })
         assert found(e, OP_SET_IMMEDIATE).len() == before + 2 && e.now.data[e.now.data.len() - 1] == 77
         CommandEncoder.close(move e)
-    } }
+    }
 }
 
 test "recording asks for no memory once it has some, and command buffers are used again" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu } {
+    provide { bgpu_hal.Gpu } {
         let pipeline = keep_words(pipeline_words(1)) ?? 0
         defer free_words(pipeline)
         let e = encoder(PrivateCapabilities.VERTEX_BUFFER_LAYOUT)
@@ -193,7 +193,7 @@ test "recording asks for no memory once it has some, and command buffers are use
         }
         assert std.mem.size_of<Command>() == 32
         CommandEncoder.close(move e)
-    } }
+    }
 }
 
 // ---------------------------------------------------------------- EGL 1.4 Wayland & config tiers

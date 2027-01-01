@@ -102,67 +102,67 @@ fn Object.cast(o: Object, iid: Guid) -> Object needs { bgpu_vk.Memory, Com } fai
 
 /// The first function of each call is the address of what to call, from `Object.method` or a library.
 shareable extern service Com {
-    @indirect fn query_interface(f: u64, this: u64, iid: Guid, mut out: u64) -> i32
-    @indirect fn release(f: u64, this: u64) -> u32
+    fn query_interface(f: u64, this: u64, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_p_p"
+    fn release(f: u64, this: u64) -> u32 = "bgpu_hal_c_u32__u64"
     /// Methods with nothing else to say, and with one number or object.
-    @indirect fn call(f: u64, this: u64) -> i32
-    @indirect fn call_u32(f: u64, this: u64, n: u32) -> i32
-    @indirect fn call_u64(f: u64, this: u64, n: u64) -> i32
-    @indirect fn call_two(f: u64, this: u64, a: u64, b: u64) -> i32
-    @indirect fn get_u32(f: u64, this: u64) -> u32
-    @indirect fn get_u64(f: u64, this: u64) -> u64
-    @indirect fn get_object(f: u64, this: u64, mut out: u64) -> i32
+    fn call(f: u64, this: u64) -> i32 = "bgpu_hal_c_i32__u64"
+    fn call_u32(f: u64, this: u64, n: u32) -> i32 = "bgpu_hal_c_i32__u64_u32"
+    fn call_u64(f: u64, this: u64, n: u64) -> i32 = "bgpu_hal_c_i32__u64_u64"
+    fn call_two(f: u64, this: u64, a: u64, b: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_u64"
+    fn get_u32(f: u64, this: u64) -> u32 = "bgpu_hal_c_u32__u64"
+    fn get_u64(f: u64, this: u64) -> u64 = "bgpu_hal_c_u64__u64"
+    fn get_object(f: u64, this: u64, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_p"
 
-    @indirect fn create_factory(f: u64, iid: Guid, mut out: u64) -> i32
-    @indirect fn create_factory_with(f: u64, flags: u32, iid: Guid, mut out: u64) -> i32
-    @indirect fn object_at(f: u64, this: u64, index: u32, mut out: u64) -> i32
-    @indirect fn interface_at(f: u64, this: u64, index: u32, iid: Guid, mut out: u64) -> i32
-    @indirect fn adapter_by_luid(f: u64, this: u64, luid: u64, iid: Guid, mut out: u64) -> i32
-    @indirect fn check_feature(f: u64, this: u64, feature: i32, mut data: i32, size: u32) -> i32
-    @indirect fn fill_words(f: u64, this: u64, @ptr mut words: [u32]) -> i32
-    @indirect fn associate_window(f: u64, this: u64, hwnd: u64, flags: u32) -> i32
-    @indirect fn swapchain_for_window(f: u64, this: u64, queue: u64, hwnd: u64, desc: SwapChainDesc, fullscreen: u64, output: u64, mut out: u64) -> i32
-    @indirect fn swapchain_for_composition(f: u64, this: u64, queue: u64, desc: SwapChainDesc, output: u64, mut out: u64) -> i32
-    @indirect fn present(f: u64, this: u64, interval: u32, flags: u32) -> i32
+    fn create_factory(f: u64, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__p_p"
+    fn create_factory_with(f: u64, flags: u32, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u32_p_p"
+    fn object_at(f: u64, this: u64, index: u32, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u32_p"
+    fn interface_at(f: u64, this: u64, index: u32, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u32_p_p"
+    fn adapter_by_luid(f: u64, this: u64, luid: u64, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_p_p"
+    fn check_feature(f: u64, this: u64, feature: i32, mut data: i32, size: u32) -> i32 = "bgpu_hal_c_i32__u64_i32_p_u32"
+    fn fill_words(f: u64, this: u64, @ptr mut words: [u32]) -> i32 = "bgpu_hal_c_i32__u64_p"
+    fn associate_window(f: u64, this: u64, hwnd: u64, flags: u32) -> i32 = "bgpu_hal_c_i32__u64_u64_u32"
+    fn swapchain_for_window(f: u64, this: u64, queue: u64, hwnd: u64, desc: SwapChainDesc, fullscreen: u64, output: u64, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_u64_p_u64_u64_p"
+    fn swapchain_for_composition(f: u64, this: u64, queue: u64, desc: SwapChainDesc, output: u64, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_p_u64_p"
+    fn present(f: u64, this: u64, interval: u32, flags: u32) -> i32 = "bgpu_hal_c_i32__u64_u32_u32"
 
-    @indirect fn create_device(f: u64, adapter: u64, level: i32, iid: Guid, mut out: u64) -> i32
-    @indirect fn factory_create_device(f: u64, this: u64, adapter: u64, level: i32, iid: Guid, mut out: u64) -> i32
-    @indirect fn get_interface(f: u64, clsid: Guid, iid: Guid, mut out: u64) -> i32
-    @indirect fn factory_interface(f: u64, this: u64, clsid: Guid, iid: Guid, mut out: u64) -> i32
-    @indirect fn create_device_factory(f: u64, this: u64, version: u32, path: bgpu_vk.CStrPtr, iid: Guid, mut out: u64) -> i32
-    @indirect fn create_with(f: u64, this: u64, desc: FourNumbers, iid: Guid, mut out: u64) -> i32
-    @indirect fn create_allocator(f: u64, this: u64, ty: i32, iid: Guid, mut out: u64) -> i32
-    @indirect fn create_pipeline(f: u64, this: u64, @ptr desc: [u32], iid: Guid, mut out: u64) -> i32
-    @indirect fn create_list(f: u64, this: u64, node: u32, ty: i32, allocator: u64, pipeline: u64, iid: Guid, mut out: u64) -> i32
-    @indirect fn increment(f: u64, this: u64, ty: i32) -> u32
-    @indirect fn create_root_signature(f: u64, this: u64, node: u32, @ptr blob: [u8], size: u64, iid: Guid, mut out: u64) -> i32
-    @indirect fn create_target_view(f: u64, this: u64, resource: u64, desc: u64, handle: u64)
-    @indirect fn create_shared_handle(f: u64, this: u64, object: u64, attributes: u64, access: u32, name: u64, mut out: u64) -> i32
-    @indirect fn create_fence(f: u64, this: u64, value: u64, flags: i32, iid: Guid, mut out: u64) -> i32
-    @indirect fn heap_start(f: u64, this: u64, mut out: u64) -> u64
+    fn create_device(f: u64, adapter: u64, level: i32, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_i32_p_p"
+    fn factory_create_device(f: u64, this: u64, adapter: u64, level: i32, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_i32_p_p"
+    fn get_interface(f: u64, clsid: Guid, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__p_p_p"
+    fn factory_interface(f: u64, this: u64, clsid: Guid, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_p_p_p"
+    fn create_device_factory(f: u64, this: u64, version: u32, path: bgpu_vk.CStrPtr, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u32_u64_p_p"
+    fn create_with(f: u64, this: u64, desc: FourNumbers, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_p_p_p"
+    fn create_allocator(f: u64, this: u64, ty: i32, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_i32_p_p"
+    fn create_pipeline(f: u64, this: u64, @ptr desc: [u32], iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_p_p_p"
+    fn create_list(f: u64, this: u64, node: u32, ty: i32, allocator: u64, pipeline: u64, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u32_i32_u64_u64_p_p"
+    fn increment(f: u64, this: u64, ty: i32) -> u32 = "bgpu_hal_c_u32__u64_i32"
+    fn create_root_signature(f: u64, this: u64, node: u32, @ptr blob: [u8], size: u64, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u32_p_u64_p_p"
+    fn create_target_view(f: u64, this: u64, resource: u64, desc: u64, handle: u64) = "bgpu_hal_c_v__u64_u64_u64_u64"
+    fn create_shared_handle(f: u64, this: u64, object: u64, attributes: u64, access: u32, name: u64, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_u64_u32_u64_p"
+    fn create_fence(f: u64, this: u64, value: u64, flags: i32, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_i32_p_p"
+    fn heap_start(f: u64, this: u64, mut out: u64) -> u64 = "bgpu_hal_c_u64__u64_p"
 
-    @indirect fn execute(f: u64, this: u64, count: u32, @ptr lists: [u64])
-    @indirect fn draw(f: u64, this: u64, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32)
-    @indirect fn set_topology(f: u64, this: u64, topology: i32)
-    @indirect fn set_viewports(f: u64, this: u64, count: u32, viewport: Viewport)
-    @indirect fn set_scissors(f: u64, this: u64, count: u32, scissor: WindowRect)
-    @indirect fn barrier(f: u64, this: u64, count: u32, b: Transition)
-    @indirect fn set_object(f: u64, this: u64, object: u64)
-    @indirect fn set_targets(f: u64, this: u64, count: u32, @ptr handles: [u64], one_range: i32, depth: u64)
+    fn execute(f: u64, this: u64, count: u32, @ptr lists: [u64]) = "bgpu_hal_c_v__u64_u32_p"
+    fn draw(f: u64, this: u64, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) = "bgpu_hal_c_v__u64_u32_u32_u32_u32"
+    fn set_topology(f: u64, this: u64, topology: i32) = "bgpu_hal_c_v__u64_i32"
+    fn set_viewports(f: u64, this: u64, count: u32, viewport: Viewport) = "bgpu_hal_c_v__u64_u32_p"
+    fn set_scissors(f: u64, this: u64, count: u32, scissor: WindowRect) = "bgpu_hal_c_v__u64_u32_p"
+    fn barrier(f: u64, this: u64, count: u32, b: Transition) = "bgpu_hal_c_v__u64_u32_p"
+    fn set_object(f: u64, this: u64, object: u64) = "bgpu_hal_c_v__u64_u64"
+    fn set_targets(f: u64, this: u64, count: u32, @ptr handles: [u64], one_range: i32, depth: u64) = "bgpu_hal_c_v__u64_u32_p_i32_u64"
 
-    @indirect fn interface_of(f: u64, object: u64, iid: Guid, mut out: u64) -> i32
-    @indirect fn target_for_window(f: u64, this: u64, hwnd: u64, topmost: i32, mut out: u64) -> i32
+    fn interface_of(f: u64, object: u64, iid: Guid, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_p_p"
+    fn target_for_window(f: u64, this: u64, hwnd: u64, topmost: i32, mut out: u64) -> i32 = "bgpu_hal_c_i32__u64_u64_i32_p"
 
-    @indirect fn client_rect(f: u64, hwnd: u64, mut r: WindowRect) -> i32
-    @indirect fn monitor_from_window(f: u64, hwnd: u64, flags: u32) -> u64
-    @indirect fn words_of(f: u64, handle: u64, @ptr mut words: [u32]) -> i32
-    @indirect fn device_info(f: u64, @ptr mut words: [u32]) -> i32
-    @indirect fn config_sizes(f: u64, flags: u32, mut paths: u32, mut modes: u32) -> i32
-    @indirect fn query_config(f: u64, flags: u32, mut path_count: u32, @ptr mut paths: [u32], mut mode_count: u32, @ptr mut modes: [u32], topology: u64) -> i32
+    fn client_rect(f: u64, hwnd: u64, mut r: WindowRect) -> i32 = "bgpu_hal_c_i32__u64_p"
+    fn monitor_from_window(f: u64, hwnd: u64, flags: u32) -> u64 = "bgpu_hal_c_u64__u64_u32"
+    fn words_of(f: u64, handle: u64, @ptr mut words: [u32]) -> i32 = "bgpu_hal_c_i32__u64_p"
+    fn device_info(f: u64, @ptr mut words: [u32]) -> i32 = "bgpu_hal_c_i32__p"
+    fn config_sizes(f: u64, flags: u32, mut paths: u32, mut modes: u32) -> i32 = "bgpu_hal_c_i32__u32_p_p"
+    fn query_config(f: u64, flags: u32, mut path_count: u32, @ptr mut paths: [u32], mut mode_count: u32, @ptr mut modes: [u32], topology: u64) -> i32 = "bgpu_hal_c_i32__u32_p_p_p_p_u64"
 
-    @target(os: "windows") fn create_event(attributes: u64, manual_reset: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
-    @target(os: "windows") fn wait_for_object(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
-    @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn create_event(attributes: u64, manual_reset: i32, initial: i32, name: u64) -> u64 = "bgpu_hal_win_create_event"
+    fn wait_for_object(handle: u64, milliseconds: u32) -> u32 = "bgpu_hal_win_wait_for_object"
+    fn close_handle(handle: u64) -> i32 = "bgpu_hal_win_close_handle"
 }
 
 fn close_handle(handle: u64) needs { Com } {

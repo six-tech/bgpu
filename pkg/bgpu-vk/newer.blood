@@ -44,7 +44,7 @@ pub const StructureType.SURFACE_CREATE_INFO_OHOS: StructureType = StructureType 
 pub shareable extern service Newer {
     fn physical_device_ray_tracing_invocation_reorder_features_ext(mut x: PhysicalDeviceRayTracingInvocationReorderFeaturesEXT) -> Ptr = "bgpu_vk_at"
     fn physical_device_ray_tracing_invocation_reorder_properties_ext(mut x: PhysicalDeviceRayTracingInvocationReorderPropertiesEXT) -> Ptr = "bgpu_vk_at"
-    @indirect fn create_surface_ohos(fp: u64, instance: InstanceHandle, create_info: SurfaceCreateInfoOHOS, allocator: AllocationCallbacksPtr, mut surface: SurfaceKHR) -> VkResult
+    fn create_surface_ohos(fp: u64, instance: InstanceHandle, create_info: SurfaceCreateInfoOHOS, allocator: AllocationCallbacksPtr, mut surface: SurfaceKHR) -> VkResult = "bgpu_vk_c_i32__u64_p_u64_p"
 }
 
 /// The instance-level functions of VK_OHOS_surface.

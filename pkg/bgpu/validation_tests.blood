@@ -13,7 +13,7 @@ fn noop_adapter(noop: bgpu_types.NoopBackendOptions, apply_limit_buckets: bool =
 }
 
 test "what is written to a buffer can be read back" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let d = Device.noop()?
         defer d.close()
         let b = d.create_buffer(label: "hello world", size: 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.COPY_SRC)
@@ -24,7 +24,7 @@ test "what is written to a buffer can be read back" {
         d.write_buffer_with(r, 0, 4, |mut all: [u8]| { for i in 0..4 { all[i] = (i + 1).to_u8() } })
         let _ = d.submit([])
         assert d.read_buffer(r)? == [1, 2, 3, 4]
-    } }
+    }
 }
 
 priv fn next(mut state: u64, below: u64) -> u64 {
@@ -56,10 +56,10 @@ fn write_with_belt(is_recalled_on_submit: bool) needs { Gpu, std.Log } fails { E
 }
 
 test "a belt takes writes of every size" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         write_with_belt(false)?
         write_with_belt(true)?
-    } }
+    }
 }
 
 /// The first error of a belt whose memory can also be used for `usage`.
@@ -72,7 +72,7 @@ fn error_of_belt(d: Device, usage: u64) -> str needs { Gpu, std.Log } {
 }
 
 test "the memory of a belt is only for copies, unless the device can map any buffer" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let some = Device.noop()?
         defer some.close()
         let any = Device.noop(required_features: bgpu_types.Features.MAPPABLE_PRIMARY_BUFFERS)?
@@ -84,7 +84,7 @@ test "the memory of a belt is only for copies, unless the device can map any buf
             assert error_of_belt(some, usage).contains("can only be combined with the opposite `COPY`")
             assert error_of_belt(any, usage) == ""
         }
-    } }
+    }
 }
 
 /// Makes mistakes in a scope of its own, and counts those of others that it got.
@@ -102,18 +102,18 @@ fn mistakes_of_others(d: Device, who: u64) -> u64 needs { Gpu, std.Log } {
 }
 
 test "a scope only catches the errors of its thread" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null, std.tasks.PoolTasks } {
+    provide { Gpu, std.Log.Null, std.tasks.PoolTasks } {
         let d = Device.noop()?
         defer d.close()
         d.keep_errors()
         let who: Vec<u64> = [1, 2, 3, 4]
         assert std.tasks.par_map(who, { (n: u64) -> u64 => mistakes_of_others(d, n) }) == [0u64, 0, 0, 0]
         assert d.take_errors().is_empty()
-    } }
+    }
 }
 
 test "what was never written is zero when it is mapped" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let d = Device.noop()?
         defer d.close()
         let b = d.create_buffer(size: 1024, usage: bgpu_types.BufferUsages.MAP_READ)
@@ -132,11 +132,11 @@ test "what was never written is zero when it is mapped" {
         d.unmap(w)
         let all = d.download_buffer(w)?
         assert all[0..4] == [1, 1, 1, 1] && all[4..1016] == zeros[4..1016] && all[1016..1024] == [2, 2, 2, 2, 0, 0, 0, 0]
-    } }
+    }
 }
 
 test "only what is mapped can be used, and only as it was mapped" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let d = Device.noop()?
         defer d.close()
         let b = d.create_buffer(size: 1024, usage: bgpu_types.BufferUsages.MAP_WRITE | bgpu_types.BufferUsages.COPY_SRC)
@@ -146,11 +146,11 @@ test "only what is mapped can be used, and only as it was mapped" {
         assert (try d.write_mapped(b, 0, [1, 2, 3, 4])) is .Ok
         assert (try d.write_mapped(b, 512, [1, 2, 3, 4])) is .Err
         assert (try d.read_mapped(b, 0, .Some(4))) is .Err
-    } }
+    }
 }
 
 test "a mapping that cannot be says so" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let d = Device.noop()?
         defer d.close()
         let scope = d.push_error_scope(.Validation)
@@ -160,11 +160,11 @@ test "a mapping that cannot be says so" {
         assert d.map_async(b, .Read) == .None
         assert again.pop(d) is .Some
         assert !(d.map_status(b) is .Mapped(_)) && !(d.map_status(b) is .Pending)
-    } }
+    }
 }
 
 test "a mapping fails if the device is destroyed before" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         for (mode, usage) in [(bgpu_types.MapMode.Read, bgpu_types.BufferUsages.MAP_READ), (bgpu_types.MapMode.Write, bgpu_types.BufferUsages.MAP_WRITE)] {
             for size in [0u64, 16] {
                 let d = Device.noop()?
@@ -178,7 +178,7 @@ test "a mapping fails if the device is destroyed before" {
                 assert (try d.read_mapped(b)) is .Err
             }
         }
-    } }
+    }
 }
 
 /// What a submission says that asks for this mapping when it is done.
@@ -191,7 +191,7 @@ fn error_of_late_map(d: Device, b: Buffer, offset: u64, size: Option<u64>) -> st
 }
 
 test "a mapping that was put off is checked when it is asked for" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let d = Device.noop()?
         defer d.close()
         let usage = bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST
@@ -207,11 +207,11 @@ test "a mapping that was put off is checked when it is asked for" {
         e.clear_buffer(b)
         let _ = d.submit([e.finish()])
         assert scope.pop(d) is .Some(e) && e.message.contains("Buffer with 'read buffer' label is still mapped")
-    } }
+    }
 }
 
 test "a submission is done after the poll that follows it" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let d = Device.noop()?
         defer d.close()
         let b = d.create_buffer(size: 16, usage: bgpu_types.BufferUsages.MAP_READ | bgpu_types.BufferUsages.COPY_DST)
@@ -223,11 +223,11 @@ test "a submission is done after the poll that follows it" {
         let .Some(index) = d.submit([e.finish()]) else { assert false; return }
         let _ = d.poll()?
         assert d.map_status(b) == .Mapped(.Read) && d.is_done(index)
-    } }
+    }
 }
 
 test "a shader uses the matrices that the adapter has, and no others" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let a = noop_adapter(.{})?
         defer a.close()
         let d = a.request_device(required_features: bgpu_types.Features.EXPERIMENTAL_COOPERATIVE_MATRIX.union(bgpu_types.Features.SHADER_F16), experimental_features: .enabled())?
@@ -252,7 +252,7 @@ test "a shader uses the matrices that the adapter has, and no others" {
             } }
         }
         assert rejected == 32 - reported.len() && !reported.is_empty()
-    } }
+    }
 }
 
 /// The bucket that this adapter falls in, and whether it has subgroups after that.
@@ -268,7 +268,7 @@ fn bucket_of(noop: bgpu_types.NoopBackendOptions) -> (str, bool) needs { Gpu, st
 }
 
 test "an adapter is put with those that are as good" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let least = bgpu_types.NoopBackendOptions { device_type: .Some(.DiscreteGpu), features: .Some(bgpu_types.Features.CORE_FEATURES_AND_LIMITS) }
         assert bucket_of(least) == ("default", false)
         assert bucket_of(.{ device_type: .Some(.Cpu), features: least.features }) == ("fallback", false)
@@ -283,11 +283,11 @@ test "an adapter is put with those that are as good" {
         limits.max_vertex_attributes = 29
         let (_, below) = bucket_of(.{ device_type: .Some(.DiscreteGpu), limits: .Some(move limits), subgroup_min_size: .Some(7), subgroup_max_size: .Some(32) })
         assert !below
-    } }
+    }
 }
 
 test "there can be several instances" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         for _ in 0..3 { noop_adapter(.{})?.close() }
         let first = noop_adapter(.{})?
         defer first.close()
@@ -301,5 +301,5 @@ test "there can be several instances" {
         let scope = e.push_error_scope(.Validation)
         e.write_buffer(b, 0, [1, 2, 3, 4])
         assert scope.pop(e) is .Some
-    } }
+    }
 }

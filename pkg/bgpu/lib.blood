@@ -21,7 +21,7 @@
 ///   [[Device.keep_errors]] was called.
 /// - Plain data, such as formats and blend states, is in `bgpu_types`.
 ///
-/// The root of a program wires what the calls need with `provide { std.Unsafe } { provide { bgpu.Gpu } { .. } }`.
+/// The root of a program wires what the calls need with `provide { bgpu.Gpu } { .. }`.
 namespace bgpu
 
 /// What it takes to call a GPU.

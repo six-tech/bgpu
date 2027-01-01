@@ -130,7 +130,7 @@ pub fn CommandEncoder.build_acceleration_structures(mut e: CommandEncoder, blase
 
 /// Says that native commands of this encoder ([[CommandEncoder.open_hal]]) build these structures, the bottom level ones
 /// before the top level ones that have them. Whoever says it has to see to it that what a top level one has stays there.
-pub fn CommandEncoder.mark_acceleration_structures_built(mut e: CommandEncoder, blases: [BlasId], tlases: [TlasId]) needs { std.Log, std.Unsafe } {
+pub fn CommandEncoder.mark_acceleration_structures_built(mut e: CommandEncoder, blases: [BlasId], tlases: [TlasId]) needs { std.Log } {
     let missing = std.sync.Shared.with_mutex(e.link.locked, |mut l: Locked| -> Option<BuildAccelerationStructureError> {
         if !l.state[0].valid { return .Some(.Device(.Lost)) }
         if l.state[0].lacks_acceleration_structures() is .Some(m) { .Some(.MissingFeatures(m)) } else { .None }

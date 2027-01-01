@@ -5,5 +5,34 @@ Package {
     src: "."
     caps: []
     test_caps: [.Stdio]
-    ffi: Ffi { symbols: ["@indirect", "bgpu_metal_test_*", "memcpy", "strlen", "dlopen", "dlsym"] }
+    ffi: Ffi {
+        symbols: ["bgpu_metal_*"]
+        links: [
+            Link {
+                target: "macos"
+                c_sources: ["c/bgpu_metal_shim.m"]
+                c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "ios"
+                c_sources: ["c/bgpu_metal_shim.m"]
+                c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "linux"
+                c_sources: ["c/bgpu_metal_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "android"
+                c_sources: ["c/bgpu_metal_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "windows"
+                c_sources: ["c/bgpu_metal_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+        ]
+    }
 }

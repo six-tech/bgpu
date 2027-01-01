@@ -52,17 +52,12 @@ pub fn Pfn.of<F>(f: std.ffi.CFn<F>) -> Pfn { Pfn { addr: f.raw() } }
 @inline pub fn CStrPtr.of(s: std.ffi.CStr) -> CStrPtr { CStrPtr { addr: s.as_ptr() } }
 
 /// Copies a string of the driver's, as in a debug callback. Null is empty.
-pub fn CStrPtr.to_str(p: CStrPtr) -> str needs { std.Unsafe } {
-    let bytes: Vec<u8> = []
+pub fn CStrPtr.to_str(p: CStrPtr) -> str needs { Memory } {
     if p.addr == 0 { return "" }
-    let from = std.ffi.Ptr.from_raw<u8>(p.addr)
-    let i: u64 = 0
-    loop {
-        let b = from.read_at(i)
-        if b == 0 { break () }
-        bytes.push(b)
-        i += 1
-    }
+    let n = Memory.strlen(p)
+    if n == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Memory.get_u8(mut bytes, Ptr { addr: p.addr }, n)
     std.text.from_utf8_lossy(bytes)
 }
 
@@ -113,43 +108,32 @@ pub fn CStrings.list(mut s: CStrings) -> CStrPtrPtr needs { At } {
 
 /// Puts `chain` in front of `existing`, the `p_next` of a struct, and gives the new `p_next`. `chain` must not be null,
 /// and every struct in it must still be alive.
-pub fn splice_chain(chain: Ptr, existing: Ptr) -> Ptr needs { std.Unsafe } {
-    let tail = std.ffi.MutPtr.from_raw<BaseOutStructure>(chain.addr)
-    loop {
-        let link = tail.read()
-        if link.p_next.addr == 0 {
-            link.p_next = BaseOutStructurePtr { addr: existing.addr }
-            tail.write(link)
-            break ()
-        }
-        tail = std.ffi.MutPtr.from_raw<BaseOutStructure>(link.p_next.addr)
-    }
-    chain
+pub fn splice_chain(chain: Ptr, existing: Ptr) -> Ptr needs { Memory } {
+    Memory.splice_chain(chain, existing)
 }
 
 /// The struct of type `s_type` in a chain, or null.
-pub fn find_in_chain(chain: Ptr, s_type: StructureType) -> Ptr needs { std.Unsafe } {
-    let at = chain
-    while at.addr != 0 {
-        let link = std.ffi.Ptr.from_raw<BaseOutStructure>(at.addr).read()
-        if link.s_type == s_type { break () }
-        at = link.p_next.any()
-    }
-    at
+pub fn find_in_chain(chain: Ptr, s_type: StructureType) -> Ptr needs { Memory } {
+    Memory.find_in_chain(chain, s_type)
 }
 
 /// Copies between Blood's memory and memory Vulkan has mapped.
 pub shareable extern service Memory {
-    priv fn put_u8(to: Ptr, @ptr xs: [u8], bytes: u64) -> Ptr = "memcpy"
-    priv fn put_u32(to: Ptr, @ptr xs: [u32], bytes: u64) -> Ptr = "memcpy"
-    priv fn put_f32(to: Ptr, @ptr xs: [f32], bytes: u64) -> Ptr = "memcpy"
-    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn get_u32(@ptr mut xs: [u32], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn get_f32(@ptr mut xs: [f32], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn move_bytes(to: Ptr, from_: Ptr, bytes: u64) -> Ptr = "memmove"
-    priv fn set_bytes(to: Ptr, value: i32, bytes: u64) -> Ptr = "memset"
-    priv fn calloc(count: u64, size: u64) -> Ptr = "calloc"
-    priv fn free(p: Ptr) = "free"
+    priv fn strlen(s: CStrPtr) -> u64 = "bgpu_vk_strlen"
+    priv fn splice_chain(chain: Ptr, existing: Ptr) -> Ptr = "bgpu_vk_splice_chain"
+    priv fn find_in_chain(chain: Ptr, s_type: StructureType) -> Ptr = "bgpu_vk_find_in_chain"
+    priv fn put_u8(to: Ptr, @ptr xs: [u8], bytes: u64) -> Ptr = "bgpu_vk_copy_to_addr"
+    priv fn put_u32(to: Ptr, @ptr xs: [u32], bytes: u64) -> Ptr = "bgpu_vk_copy_to_addr"
+    priv fn put_u64(to: Ptr, @ptr xs: [u64], bytes: u64) -> Ptr = "bgpu_vk_copy_to_addr"
+    priv fn put_f32(to: Ptr, @ptr xs: [f32], bytes: u64) -> Ptr = "bgpu_vk_copy_to_addr"
+    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "bgpu_vk_copy_from_addr"
+    priv fn get_u32(@ptr mut xs: [u32], from_: Ptr, bytes: u64) -> Ptr = "bgpu_vk_copy_from_addr"
+    priv fn get_u64(@ptr mut xs: [u64], from_: Ptr, bytes: u64) -> Ptr = "bgpu_vk_copy_from_addr"
+    priv fn get_f32(@ptr mut xs: [f32], from_: Ptr, bytes: u64) -> Ptr = "bgpu_vk_copy_from_addr"
+    priv fn move_bytes(to: Ptr, from_: Ptr, bytes: u64) -> Ptr = "bgpu_vk_memmove"
+    priv fn set_bytes(to: Ptr, value: i32, bytes: u64) -> Ptr = "bgpu_vk_memset"
+    priv fn calloc(count: u64, size: u64) -> Ptr = "bgpu_vk_calloc"
+    priv fn free(p: Ptr) = "bgpu_vk_free"
 }
 
 /// `bytes` zeros that C's heap keeps until `free_heap`, or null if it has no room.
@@ -163,9 +147,11 @@ pub fn Ptr.fill(p: Ptr, value: u8, bytes: u64) needs { Memory } { let _ = Memory
 /// Copies `xs` to mapped memory, which must have room for it.
 pub fn Ptr.upload_u8(p: Ptr, xs: [u8]) needs { Memory } { let _ = Memory.put_u8(p, xs, xs.len()) }
 pub fn Ptr.upload_u32(p: Ptr, xs: [u32]) needs { Memory } { let _ = Memory.put_u32(p, xs, xs.len() * 4) }
+pub fn Ptr.upload_u64(p: Ptr, xs: [u64]) needs { Memory } { let _ = Memory.put_u64(p, xs, xs.len() * 8) }
 pub fn Ptr.upload_f32(p: Ptr, xs: [f32]) needs { Memory } { let _ = Memory.put_f32(p, xs, xs.len() * 4) }
 
 /// Fills `xs` from mapped memory, which must hold as much.
 pub fn Ptr.download_u8(p: Ptr, mut xs: [u8]) needs { Memory } { let n = xs.len(); let _ = Memory.get_u8(mut xs, p, n) }
 pub fn Ptr.download_u32(p: Ptr, mut xs: [u32]) needs { Memory } { let n = xs.len() * 4; let _ = Memory.get_u32(mut xs, p, n) }
+pub fn Ptr.download_u64(p: Ptr, mut xs: [u64]) needs { Memory } { let n = xs.len() * 8; let _ = Memory.get_u64(mut xs, p, n) }
 pub fn Ptr.download_f32(p: Ptr, mut xs: [f32]) needs { Memory } { let n = xs.len() * 4; let _ = Memory.get_f32(mut xs, p, n) }

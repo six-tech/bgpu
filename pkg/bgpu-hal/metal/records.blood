@@ -88,17 +88,17 @@ const IS_STRUCTURE: u64 = 0xFFFF_FFFE
 
 /// What the back end needs of the system besides Metal.
 pub shareable extern service System {
-    priv fn put_layout(to: bgpu_vk.Ptr, x: LayoutRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn get_layout(mut x: LayoutRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn get_base(mut x: GroupBase, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn put_pipeline(to: bgpu_vk.Ptr, x: PipelineRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn get_pipeline(mut x: PipelineRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn put_group(to: bgpu_vk.Ptr, x: GroupRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn get_group(mut x: GroupRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn put_queries(to: bgpu_vk.Ptr, x: QueryRecord, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn get_queries(mut x: QueryRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn put_words(to: bgpu_vk.Ptr, @ptr xs: [u64], bytes: u64) -> bgpu_vk.Ptr = "memcpy"
-    priv fn get_words(@ptr mut xs: [u64], from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "memcpy"
+    priv fn put_layout(to: bgpu_vk.Ptr, x: LayoutRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    priv fn get_layout(mut x: LayoutRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    priv fn get_base(mut x: GroupBase, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    priv fn put_pipeline(to: bgpu_vk.Ptr, x: PipelineRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    priv fn get_pipeline(mut x: PipelineRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    priv fn put_group(to: bgpu_vk.Ptr, x: GroupRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    priv fn get_group(mut x: GroupRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    priv fn put_queries(to: bgpu_vk.Ptr, x: QueryRecord, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    priv fn get_queries(mut x: QueryRecord, from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
+    priv fn put_words(to: bgpu_vk.Ptr, @ptr xs: [u64], bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_to_addr"
+    priv fn get_words(@ptr mut xs: [u64], from_: bgpu_vk.Ptr, bytes: u64) -> bgpu_vk.Ptr = "bgpu_hal_copy_from_addr"
 }
 
 /// Room for a record and the words after it, or a failure if C's heap has none.

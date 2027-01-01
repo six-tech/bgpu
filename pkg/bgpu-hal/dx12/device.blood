@@ -95,7 +95,7 @@ fn Adapter.open_with(a: Adapter, raw: bgpu_d3d12.ID3D12Device, queue: bgpu_d3d12
         }
     }
     let handler = bgpu_d3d12.Ptr {}
-    if a.private_caps.instance_flags & bgpu_types.InstanceFlags.VALIDATION != 0 { handler = l.kernel.add_vectored_exception_handler(0, bgpu_d3d12.Pfn.of(System.exception_handler())) }
+    if a.private_caps.instance_flags & bgpu_types.InstanceFlags.VALIDATION != 0 { handler = l.kernel.add_vectored_exception_handler(0, bgpu_d3d12.Pfn { addr: System.exception_handler_ptr() }) }
     add_ref(queue.raw)
     add_ref(queue.raw)
     let sizes = bgpu_hal.vulkan.AllocationSizes.from_memory_hints(memory_hints)

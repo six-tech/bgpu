@@ -32,7 +32,7 @@ priv fn build_both(d: Device, flags: u8) -> (Blas, Tlas) needs { Gpu, std.Log } 
 }
 
 test "a pass can query what was built, and not what was not" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_with_rays()?
         defer i.close()
         defer d.close()
@@ -63,11 +63,11 @@ enable wgpu_ray_query;
         d.drop(blas)
         d.drop(tlas)
         assert (d.take_errors()).is_empty()
-    } }
+    }
 }
 
 test "a structure is compacted once its size is known" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_with_rays()?
         defer i.close()
         defer d.close()
@@ -83,11 +83,11 @@ test "a structure is compacted once its size is known" {
         let small = d.compact_blas(blas)
         assert (d.take_errors()).is_empty()
         assert small != blas && small.handle() is .Some && d.compaction_status(small) == .Compacted
-    } }
+    }
 }
 
 test "rays are traced with the layout that the shaders need" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_with_rays()?
         defer i.close()
         defer d.close()
@@ -124,11 +124,11 @@ var<incoming_ray_payload> got: Payload;
         for e in d.take_errors() { assert e.text() == "" }
         assert index is .Some
         d.drop(pipeline)
-    } }
+    }
 }
 
 test "a binding array takes several structures" {
-    provide { std.Unsafe } { provide { Gpu, std.Log.Null } {
+    provide { Gpu, std.Log.Null } {
         let (i, d) = open_with_rays(bgpu_types.Features.ACCELERATION_STRUCTURE_BINDING_ARRAY)?
         defer i.close()
         defer d.close()
@@ -140,5 +140,5 @@ test "a binding array takes several structures" {
         for e in d.take_errors() { assert e.text() == "" }
         let _ = d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: .AccelerationStructureArray([a, b, a]) }])
         assert (d.take_errors()).len() == 1
-    } }
+    }
 }

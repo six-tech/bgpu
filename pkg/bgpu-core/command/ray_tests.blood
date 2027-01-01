@@ -83,7 +83,7 @@ priv fn errors_of(d: Device) -> str {
 }
 
 test "what a refused submission would have built is not built" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(ray_device())?
         let s = make_scene(d)
         let never = triangle_blas(d, "never", 0)
@@ -102,11 +102,11 @@ test "what a refused submission would have built is not built" {
         assert refused && !traced && again && fine == ""
         assert why.contains("Blas ResourceErrorIdent { type: \"Blas\", label: \"never\" } is used before it is built")
         assert after.contains("Tlas ResourceErrorIdent { type: \"Tlas\", label: \"tlas\" } is used before it is built")
-    } }
+    }
 }
 
 test "a bundle only runs if the structures it reads are built" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(ray_device())?
         let s = make_scene(d)
         let size = bgpu_types.Extent3d { width: 4, height: 4 }
@@ -135,7 +135,7 @@ test "a bundle only runs if the structures it reads are built" {
         Device.close(move d)
         Instance.close(move i)
         assert made == "" && early && fine && stale && why.contains("is used before it is built")
-    } }
+    }
 }
 
 priv fn run_bundle_once(d: Device, view: TextureViewId, bundle: RenderBundleId) -> CommandBufferId needs { bgpu_hal.Gpu, std.Log } {
@@ -151,7 +151,7 @@ priv fn run_bundle_once(d: Device, view: TextureViewId, bundle: RenderBundleId) 
 }
 
 test "a build takes nothing of another device" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(ray_device())?
         let others: Vec<Device> = Vec.new_linear()
         match move try { i.request_adapter(AdapterRequest {}, bgpu_types.Backends.ALL_BITS)? } {
@@ -180,11 +180,11 @@ test "a build takes nothing of another device" {
         Device.close(move d)
         Instance.close(move i)
         assert has_two && errors == 4 && refused == 4
-    } }
+    }
 }
 
 test "indices that start in the middle of a word are cleared with all of it" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(ray_device())?
         let s = make_scene(d)
         let size = bgpu_types.BlasTriangleGeometrySizeDescriptor { index_format: .Some(.Uint16), index_count: .Some(3), ..TRIANGLE }
@@ -202,11 +202,11 @@ test "indices that start in the middle of a word are cleared with all of it" {
         Device.close(move d)
         Instance.close(move i)
         assert ok && why == "" && calls.contains(" 8..16")
-    } }
+    }
 }
 
 test "a structure can be dropped as soon as what reads it is submitted" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(ray_device())?
         let s = make_scene(d)
         let second = triangle_blas(d, "second", 0)
@@ -224,11 +224,11 @@ test "a structure can be dropped as soon as what reads it is submitted" {
         Device.close(move d)
         Instance.close(move i)
         assert ok && gone && why.contains("Blas with '' label is invalid")
-    } }
+    }
 }
 
 test "a build takes back that a structure was to be compacted" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(ray_device())?
         let s = make_scene(d)
         let b = triangle_blas(d, "big", bgpu_types.AccelerationStructureFlags.ALLOW_COMPACTION)
@@ -249,14 +249,14 @@ test "a build takes back that a structure was to be compacted" {
         Device.close(move d)
         Instance.close(move i)
         assert waiting == .Waiting && taken_back == .Idle && ready == .Ready && made == .Compacted && used && why == ""
-    } }
+    }
 }
 
 /// The structures that the back end was told of for each command buffer that reads some.
 priv fn told(d: Device) -> Vec<str> { [std.text.split(line, " ")[2].clone() for line in d.take_hal_calls() if line.starts_with("dependencies ")] }
 
 test "a back end that asks is told which structures each command buffer reads through others" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         for asks in [true, false] {
             let of = noop_desc(0)
             of.backend_options.noop.needs_structure_dependencies = asks
@@ -295,5 +295,5 @@ test "a back end that asks is told which structures each command buffer reads th
                 assert at_build.is_empty() && at_bottom.is_empty() && at_trace.is_empty() && at_order.is_empty() && at_twice.is_empty()
             }
         }
-    } }
+    }
 }

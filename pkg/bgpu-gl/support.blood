@@ -56,8 +56,8 @@ pub shareable extern service At {
 
 /// Copies between Blood's memory and C's.
 pub shareable extern service Memory {
-    fn strlen(s: CStrPtr) -> u64 = "strlen"
-    fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    fn strlen(s: CStrPtr) -> u64 = "bgpu_gl_strlen"
+    fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "bgpu_gl_copy_from_addr"
 }
 
 /// `s` with the zero that C wants at its end.

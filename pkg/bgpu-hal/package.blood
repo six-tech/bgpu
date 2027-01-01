@@ -15,7 +15,36 @@ Package {
     caps: [.Env]
     // Vulkan, Windows and Metal call it back, Direct3D 12 and Metal copy their records to and from C's heap, and the tests have
     // to wire the C that `bgpu-vk` calls.
-    ffi: Ffi { symbols: ["bgpu_hal_debug_callback", "bgpu_hal_dx12_exception", "bgpu_hal_metal_log", "memcpy", "clock_gettime", "close", "ioctl", "@indirect", "CreateEventW", "WaitForSingleObject", "CloseHandle",
-        "bgpu_hal_gl_debug_callback", "bgpu_hal_egl_debug_callback", "bgpu_hal_wgl_thread", "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_destroy",
-        "getpid"] }
+    ffi: Ffi {
+        symbols: ["bgpu_hal_*"]
+        links: [
+            Link {
+                target: "macos"
+                c_sources: ["c/bgpu_hal_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "ios"
+                c_sources: ["c/bgpu_hal_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "linux"
+                c_sources: ["c/bgpu_hal_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+                libs: ["pthread"]
+            }
+            Link {
+                target: "android"
+                c_sources: ["c/bgpu_hal_shim.c"]
+                c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            }
+            Link {
+                target: "windows"
+                c_sources: ["c/bgpu_hal_shim.c"]
+                c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-Wall", "-Wextra"]
+                libs: ["kernel32"]
+            }
+        ]
+    }
 }

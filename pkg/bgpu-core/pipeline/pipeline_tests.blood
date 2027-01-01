@@ -83,7 +83,7 @@ priv fn look(s: State) -> Made {
 }
 
 test "a render pipeline keeps what draws have to fit" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
         let m = look_at(d, make_all(d))
         Device.close(move d)
@@ -97,15 +97,15 @@ test "a render pipeline keeps what draws have to fit" {
         assert m.pass.depth_stencil == .Some(.Depth24PlusStencil8) && m.pass.sample_count == 1 && m.pass.multiview_mask == 0
         // Binding 0 of the second group has no size in the layout, but no shader uses it. Binding 2 has one.
         assert m.late == [[64], [0, 12]] && m.late_compute == [[0], [0, 0]]
-    } }
+    }
 }
 
 test "pipelines keep what they are made of until they go" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
         let m = look_at(d, make_all(d))
         Device.close(move d)
         Instance.close(move i)
         assert m.shader_holds == 3 && m.holds_after == 0
-    } }
+    }
 }

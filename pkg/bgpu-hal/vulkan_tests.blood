@@ -152,10 +152,10 @@ priv fn count_submissions(timeline: bool) -> Option<u64> needs { bgpu_hal.Gpu, s
 }
 
 test "fences count with timeline semaphores and without them" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         assert (count_submissions(true)? ?? 100) == 100
         assert (count_submissions(false)? ?? 100) == 100
-    } }
+    }
 }
 
 /// Makes and frees many bind groups in no order, and samplers alike.
@@ -222,8 +222,7 @@ priv fn churns() -> bool needs { bgpu_hal.Gpu, std.Log } {
 }
 
 test "descriptor pools grow and shrink, and samplers are shared" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } { assert churns() } }
-}
+    provide { bgpu_hal.Gpu, std.Log.Null } { assert churns() } }
 
 test "Vulkan loader SONAME list falls back from libvulkan.so.1 to libvulkan.so on Linux/Android" {
     assert bgpu_vk.library_names_for(.Linux) == ["libvulkan.so.1", "libvulkan.so"]

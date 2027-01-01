@@ -34,7 +34,7 @@ fn open_first(of: bgpu_types.InstanceDescriptor, desc: bgpu_types.DeviceDescript
 }
 
 test "an instance without back ends says why it has no adapter" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let i = Instance.new("test", bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP })
         let why = match try { i.request_adapter(AdapterRequest {}, bgpu_types.Backends.ALL_BITS)? } {
             .Ok(a) => { Adapter.close(move a); "" },
@@ -42,11 +42,11 @@ test "an instance without back ends says why it has no adapter" {
         }
         Instance.close(move i)
         assert why.starts_with("No suitable graphics adapter found; noop not explicitly enabled, vulkan not requested")
-    } }
+    }
 }
 
 test "a device has what was asked for" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let limits = bgpu_types.Limits { max_bind_groups: 2, max_storage_buffers_in_vertex_stage: 11 }
         let (i, d) = open_noop(bgpu_types.DeviceDescriptor { required_limits: limits, required_features: bgpu_types.Features.TIMESTAMP_QUERY })?
         let has = d.limits()
@@ -58,11 +58,11 @@ test "a device has what was asked for" {
         Device.close(move other)
         assert has.max_bind_groups == 2 && has.max_storage_buffers_per_shader_stage == 11 && still
         assert features == bgpu_types.Features.TIMESTAMP_QUERY.union(bgpu_types.Features.CORE_FEATURES_AND_LIMITS)
-    } }
+    }
 }
 
 test "a device that asks for too much is refused" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let limits = bgpu_types.Limits { min_uniform_buffer_offset_alignment: 16 }
         let why = match try { open_noop(bgpu_types.DeviceDescriptor { required_limits: limits })? } {
             .Ok(both) => { let (i, d) = move both; Device.close(move d); Instance.close(move i); "" },
@@ -74,11 +74,11 @@ test "a device that asks for too much is refused" {
         }
         assert why == "Limit 'min_uniform_buffer_offset_alignment' value 16 is better than allowed 32"
         assert risky == "Some experimental features, EXPERIMENTAL_MESH_SHADER, were requested, but experimental features are not enabled"
-    } }
+    }
 }
 
 test "a destroyed device says so when it is polled" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
         let first = d.poll(bgpu_types.PollType.wait_indefinitely()) ?? bgpu_types.PollStatus.Poll
         let late = match try { d.poll(.Wait { submission_index: .Some(4), timeout: .None })? } { .Ok(_) => "", .Err(e) => e.text() }
@@ -91,11 +91,11 @@ test "a destroyed device says so when it is polled" {
         assert first == bgpu_types.PollStatus.QueueEmpty && all_empty && before is .None
         assert after == .Some(DeviceLost { reason: .Destroyed, message: "" })
         assert late == "Tried to wait using a submission index (4) that has not been returned by a successful submission (last successful submission: 0)"
-    } }
+    }
 }
 
 test "errors go to the scope that wants them, and the first one stays" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let (i, d) = open_noop(bgpu_types.DeviceDescriptor {})?
         let outer = d.push_error_scope(.Validation)
         let inner = d.push_error_scope(.OutOfMemory)
@@ -117,7 +117,7 @@ test "errors go to the scope that wants them, and the first one stays" {
         assert wrong == .Some(ErrorScopeError.WrongOrder) && none == .Some(ErrorScopeError.Empty) && rest == 0
         assert oom is .Some(e) && e.text() == "Out of Memory"
         assert first is .Some(e) && e.text() == "Validation Error\n\nCaused by:\n  In Device::test, label = 'it'\n    Buffer with 'n0' label is invalid\n"
-    } }
+    }
 }
 
 test "a table gives freed places again and forgets old ids" {
@@ -152,7 +152,7 @@ test "the clock knows which drops an open encoder can have seen" {
 }
 
 test "an instance is made one API at a time" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let calls: u32 = 0
         let desc = noop_desc(bgpu_types.InstanceFlags.STRICT_WEBGPU_COMPLIANCE)
         desc.backends = bgpu_types.Backends.NOOP
@@ -179,11 +179,11 @@ test "an instance is made one API at a time" {
         })
         Instance.close(move i)
         assert calls == 1 && found == 1
-    } }
+    }
 }
 
 test "an API that could not be reached is told from one that was not asked for" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let desc = noop_desc(0)
         desc.backends = bgpu_types.Backends.NOOP | bgpu_types.Backends.DX12
         let b = InstanceBuilder.new("test", desc)
@@ -195,11 +195,11 @@ test "an API that could not be reached is told from one that was not asked for" 
         }
         Instance.close(move i)
         assert why.starts_with("No suitable graphics adapter found") && why.contains("dx12")
-    } }
+    }
 }
 
 test "a descriptor is checked without opening a device" {
-    provide { std.Unsafe } { provide { bgpu_hal.Gpu, std.Log.Null } {
+    provide { bgpu_hal.Gpu, std.Log.Null } {
         let desc = noop_desc(0)
         desc.backends = bgpu_types.Backends.NOOP
         let i = Instance.new("test", desc)
@@ -215,5 +215,5 @@ test "a descriptor is checked without opening a device" {
         Instance.close(move i)
         assert buffers == 11
         assert said.starts_with("Some experimental features, ")
-    } }
+    }
 }

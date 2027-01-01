@@ -2,7 +2,7 @@
 namespace bgpu_d3d12
 
 /// All a program needs to call Direct3D. A root wires it with
-/// `provide { std.Unsafe } { provide { bgpu_d3d12.Driver } { .. } }`.
+/// `provide { bgpu_d3d12.Driver } { .. }`.
 pub bundle Driver = { D3d, Unknown, Table, At, Memory, Library }
 
 /// What a function of Windows answers: an error if it is negative.
@@ -94,16 +94,18 @@ pub fn wide_text(units: [u16]) -> str {
 
 /// Copies between Blood's memory and memory Direct3D has mapped, or answers with.
 pub shareable extern service Memory {
-    priv fn put_u8(to: Ptr, @ptr xs: [u8], bytes: u64) -> Ptr = "memcpy"
-    priv fn put_u32(to: Ptr, @ptr xs: [u32], bytes: u64) -> Ptr = "memcpy"
-    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn get_u16(@ptr mut xs: [u16], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn get_u32(@ptr mut xs: [u32], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn get_u64(@ptr mut xs: [u64], from_: Ptr, bytes: u64) -> Ptr = "memcpy"
-    priv fn move_bytes(to: Ptr, from_: Ptr, bytes: u64) -> Ptr = "memmove"
-    priv fn set_bytes(to: Ptr, value: i32, bytes: u64) -> Ptr = "memset"
+    priv fn put_u8(to: Ptr, @ptr xs: [u8], bytes: u64) -> Ptr = "bgpu_d3d12_copy_to_addr"
+    priv fn put_u32(to: Ptr, @ptr xs: [u32], bytes: u64) -> Ptr = "bgpu_d3d12_copy_to_addr"
+    priv fn put_u64(to: Ptr, @ptr xs: [u64], bytes: u64) -> Ptr = "bgpu_d3d12_copy_to_addr"
+    priv fn get_u8(@ptr mut xs: [u8], from_: Ptr, bytes: u64) -> Ptr = "bgpu_d3d12_copy_from_addr"
+    priv fn get_u16(@ptr mut xs: [u16], from_: Ptr, bytes: u64) -> Ptr = "bgpu_d3d12_copy_from_addr"
+    priv fn get_u32(@ptr mut xs: [u32], from_: Ptr, bytes: u64) -> Ptr = "bgpu_d3d12_copy_from_addr"
+    priv fn get_u64(@ptr mut xs: [u64], from_: Ptr, bytes: u64) -> Ptr = "bgpu_d3d12_copy_from_addr"
+    priv fn move_bytes(to: Ptr, from_: Ptr, bytes: u64) -> Ptr = "bgpu_d3d12_memmove"
+    priv fn set_bytes(to: Ptr, value: i32, bytes: u64) -> Ptr = "bgpu_d3d12_memset"
     /// Fills a struct from what is at an address, as for `ID3D12InfoQueue.get_message`.
-    priv fn get_message(mut to: D3D12_MESSAGE, from_: Ptr, bytes: u64) -> Ptr = "memcpy"
+    priv fn get_message(mut to: D3D12_MESSAGE, from_: Ptr, bytes: u64) -> Ptr = "bgpu_d3d12_copy_from_addr"
+    priv fn get_guid(mut to: GUID, from_: Ptr, bytes: u64) -> Ptr = "bgpu_d3d12_copy_from_addr"
 }
 
 /// The message at `p`.
@@ -120,6 +122,7 @@ pub fn Ptr.fill(p: Ptr, value: u8, bytes: u64) needs { Memory } { let _ = Memory
 /// Copies `xs` to mapped memory, which must have room for it.
 pub fn Ptr.upload_u8(p: Ptr, xs: [u8]) needs { Memory } { let _ = Memory.put_u8(p, xs, xs.len()) }
 pub fn Ptr.upload_u32(p: Ptr, xs: [u32]) needs { Memory } { let _ = Memory.put_u32(p, xs, xs.len() * 4) }
+pub fn Ptr.upload_u64(p: Ptr, xs: [u64]) needs { Memory } { let _ = Memory.put_u64(p, xs, xs.len() * 8) }
 
 /// Fills `xs` from memory that holds as much.
 pub fn Ptr.download_u8(p: Ptr, mut xs: [u8]) needs { Memory } { let n = xs.len(); let _ = Memory.get_u8(mut xs, p, n) }

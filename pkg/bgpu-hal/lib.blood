@@ -11,12 +11,18 @@
 /// - Barriers between different uses of a resource are the caller's to record.
 ///
 /// A program starts with `Instance.init`, picks an adapter from `enumerate_adapters`, and opens it. A root wires what
-/// the functions need with `provide { std.Unsafe } { provide { bgpu_hal.Gpu, LOG } { .. } }`, where LOG is a layer for
+/// the functions need with `provide { bgpu_hal.Gpu, LOG } { .. }`, where LOG is a layer for
 /// `std.Log`.
 namespace bgpu_hal
 
+/// Safe C23 slice-based mapped buffer memory access.
+pub shareable extern service MappedMemory {
+    fn write(base: u64, offset: u64, bytes: [u8]) = "bgpu_hal_mapped_write"
+    fn read(base: u64, offset: u64, mut bytes: [u8]) = "bgpu_hal_mapped_read"
+}
+
 /// What it takes to call a GPU.
-pub bundle Gpu = { bgpu_vk.Driver, bgpu_hal.vulkan.System, bgpu_hal.dxgi.Com, bgpu_d3d12.Driver, bgpu_hal.dx12.System, bgpu_gl.Driver, bgpu_hal.gles.System, bgpu_metal.Driver, bgpu_hal.metal.System, bgpu_hal.metal.Callback }
+pub bundle Gpu = { MappedMemory, bgpu_vk.Driver, bgpu_hal.vulkan.System, bgpu_hal.dxgi.Com, bgpu_d3d12.Driver, bgpu_hal.dx12.System, bgpu_gl.Driver, bgpu_hal.gles.System, bgpu_metal.Driver, bgpu_hal.metal.System, bgpu_hal.metal.Callback }
 
 /// The most shader stages one bind group can be visible to at once.
 pub const MAX_CONCURRENT_SHADER_STAGES: u64 = 3

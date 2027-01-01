@@ -521,7 +521,7 @@ priv fn listen_to_egl(calls: bgpu_gl.Egl, listens: bool) needs { bgpu_hal.Gpu } 
         EGL_DEBUG_MSG_CRITICAL_KHR.to_u64(), 1, EGL_DEBUG_MSG_ERROR_KHR.to_u64(), 1, EGL_DEBUG_MSG_WARN_KHR.to_u64(), 1, EGL_DEBUG_MSG_INFO_KHR.to_u64(), 1,
         bgpu_gl.EGL_ATTRIB_NONE,
     ]
-    let _ = System.egl_debug_control(control, if listens { bgpu_gl.Pfn.of(System.egl_debug()) } else { bgpu_gl.Pfn {} }, attributes)
+    let _ = System.egl_debug_control(control, if listens { bgpu_gl.Pfn { addr: System.egl_debug_ptr() } } else { bgpu_gl.Pfn {} }, attributes)
 }
 
 /// Connects to the display and makes the context.
